@@ -48,22 +48,26 @@ ZONE_RADIUS = SREC_GEOFENCE_RADIUS
 # FIREBASE DATA
 # ============================================================
 
-firebase_data = None
+def get_soldier_data(soldier_record_id):
+    """Read one soldier record from Firebase Realtime Database."""
+    try:
+        response = requests.get(
+            FIREBASE_URL + f"/{soldier_record_id}.json",
+            timeout=5
+        )
 
-try:
+        if response.status_code == 200:
+            return response.json()
 
-    response = requests.get(
-        FIREBASE_URL + f"/{SOLDIER_ID}.json",
-        timeout=5
-    )
+        return None
 
-    if response.status_code == 200:
-        firebase_data = response.json()
+    except requests.RequestException:
+        return None
 
-except requests.RequestException:
 
-    firebase_data = None
-
+# Read both soldier records so RFID scans remain separate.
+firebase_data = get_soldier_data(SOLDIER_ID)
+soldier_002_data = get_soldier_data("Soldier_002")
 
 # ============================================================
 # READ SENSOR DATA
@@ -73,25 +77,44 @@ soldier_id = SOLDIER_ID
 
 if firebase_data:
 
-    heart_rate = firebase_data.get("heart_rate", 0)
-    temperature = firebase_data.get("temperature", 0)
-    firebase_status = firebase_data.get("status", "UNKNOWN")
+    heart_rate = firebase_data.get(
+        "heart_rate",
+        0
+    )
 
-    rfid_data = firebase_data.get("rfid", {})
+    temperature = firebase_data.get(
+        "temperature",
+        0
+    )
 
-    rfid_uid = rfid_data.get("uid", "NO SCAN")
-    rfid_soldier = rfid_data.get("soldier", "UNKNOWN")
-    rfid_status = rfid_data.get("status", "WAITING")
+    firebase_status = firebase_data.get(
+        "status",
+        "UNKNOWN"
+    )
+
+    rfid_data_001 = firebase_data.get("rfid", {}) or {}
 
 else:
 
     heart_rate = 0
     temperature = 0
     firebase_status = "NO DATA"
+    rfid_data_001 = {}
 
-    rfid_uid = "NO SCAN"
-    rfid_soldier = "UNKNOWN"
-    rfid_status = "WAITING"
+
+if soldier_002_data:
+    rfid_data_002 = soldier_002_data.get("rfid", {}) or {}
+else:
+    rfid_data_002 = {}
+
+
+rfid_uid_001 = rfid_data_001.get("uid", "NO SCAN")
+rfid_soldier_001 = rfid_data_001.get("soldier", "Soldier_001")
+rfid_status_001 = rfid_data_001.get("status", "WAITING")
+
+rfid_uid_002 = rfid_data_002.get("uid", "NO SCAN")
+rfid_soldier_002 = rfid_data_002.get("soldier", "Soldier_002")
+rfid_status_002 = rfid_data_002.get("status", "WAITING")
 
 
 # ============================================================
@@ -796,21 +819,52 @@ st.markdown(
 sec1, sec2, sec3 = st.columns(3)
 
 
-# RFID
+# RFID AUTHENTICATION - BOTH SOLDIERS
 
 with sec1:
 
+    def rfid_card_html(title, soldier_name, card_uid, auth_status):
+        if auth_status == "AUTHORIZED":
+            auth_color = "#8fd18f"
+            helmet_status = "ACTIVE"
+        elif auth_status == "DENIED":
+            auth_color = "#ff8888"
+            helmet_status = "ACCESS DENIED"
+        else:
+            auth_color = "#d4b64f"
+            helmet_status = "WAITING FOR SCAN"
+
+        return (
+            '<div class="info-box" style="margin-bottom:12px;">'
+            f'<h4>🔐 {title}</h4>'
+            f'Soldier: <b>{soldier_name}</b>'
+            '<br><br>'
+            f'Card UID: <b>{card_uid}</b>'
+            '<br><br>'
+            'Authentication: '
+            f'<b style="color:{auth_color}">{auth_status}</b>'
+            '<br><br>'
+            f'Helmet Status: <b>{helmet_status}</b>'
+            '</div>'
+        )
+
     st.markdown(
-        '<div class="info-box">'
-        '<h4>🔐 RFID AUTHENTICATION</h4>'
-        f'Soldier: <b>{soldier_id}</b>'
-        '<br><br>'
-        'Authentication: '
-        '<b>AUTHORIZED</b>'
-        '<br><br>'
-        'Helmet Status: '
-        '<b>ACTIVE</b>'
-        '</div>',
+        rfid_card_html(
+            "SOLDIER 001 RFID",
+            rfid_soldier_001,
+            rfid_uid_001,
+            rfid_status_001
+        ),
+        unsafe_allow_html=True
+    )
+
+    st.markdown(
+        rfid_card_html(
+            "SOLDIER 002 RFID",
+            rfid_soldier_002,
+            rfid_uid_002,
+            rfid_status_002
+        ),
         unsafe_allow_html=True
     )
 
