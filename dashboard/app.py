@@ -73,26 +73,25 @@ soldier_id = SOLDIER_ID
 
 if firebase_data:
 
-    heart_rate = firebase_data.get(
-        "heart_rate",
-        0
-    )
+    heart_rate = firebase_data.get("heart_rate", 0)
+    temperature = firebase_data.get("temperature", 0)
+    firebase_status = firebase_data.get("status", "UNKNOWN")
 
-    temperature = firebase_data.get(
-        "temperature",
-        0
-    )
+    rfid_data = firebase_data.get("rfid", {})
 
-    firebase_status = firebase_data.get(
-        "status",
-        "UNKNOWN"
-    )
+    rfid_uid = rfid_data.get("uid", "NO SCAN")
+    rfid_soldier = rfid_data.get("soldier", "UNKNOWN")
+    rfid_status = rfid_data.get("status", "WAITING")
 
 else:
 
     heart_rate = 0
     temperature = 0
     firebase_status = "NO DATA"
+
+    rfid_uid = "NO SCAN"
+    rfid_soldier = "UNKNOWN"
+    rfid_status = "WAITING"
 
 
 # ============================================================
