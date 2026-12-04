@@ -130,7 +130,15 @@ def render_dashboard():
     if current_scan:
         raw_status = str(current_scan.get("status", "")).upper()
         uid = str(current_scan.get("uid") or "--")
-        if raw_status in ("DENIED", "UNAUTHORIZED", "ACCESS DENIED"):
+        # Treat common Firebase status labels as an unauthorized scan.
+        # This changes only RFID status recognition; the existing red warning UI is preserved.
+        is_unauthorized = (
+            raw_status in ("DENIED", "UNAUTHORIZED", "ACCESS DENIED")
+            or "UNAUTHORIZED" in raw_status
+            or "DENIED" in raw_status
+            or "NOT AUTHORIZED" in raw_status
+        )
+        if is_unauthorized:
             rfid_status, rfid_class, unauthorized = "ACCESS DENIED", "danger", True
             holder = "UNAUTHORIZED USER"
         elif raw_status in ("AUTHORIZED", "ACCESS GRANTED"):
