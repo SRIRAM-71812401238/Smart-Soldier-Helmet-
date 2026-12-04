@@ -54,8 +54,8 @@ st.markdown(
 html,body,[data-testid="stAppViewContainer"],.stApp{background:radial-gradient(ellipse at 10% 0%,#29391f 0%,transparent 38%),linear-gradient(135deg,#080c07,#111b0f 55%,#080c07)!important;color:var(--text)!important}
 [data-testid="stHeader"],footer,#MainMenu,[data-testid="stSidebar"]{display:none!important}
 .block-container{max-width:100%!important;padding:.75rem 1.15rem .45rem!important}
-[data-testid="stVerticalBlock"]{gap:.75rem!important}
-[data-testid="stHorizontalBlock"]{align-items:stretch!important;gap:.8rem!important}
+[data-testid="stVerticalBlock"]{gap:.9rem!important}
+[data-testid="stHorizontalBlock"]{align-items:stretch!important;gap:1rem!important}
 .head{display:flex;justify-content:space-between;align-items:center;gap:16px;background:linear-gradient(100deg,#2a3b20,#111a0f);border:1px solid #637b48;border-left:7px solid var(--olive);border-radius:7px;padding:15px 21px;box-shadow:0 8px 24px #0007}
 .brand{font:900 clamp(27px,3vw,39px)/1 'Barlow Condensed',sans-serif;letter-spacing:2px;color:#d8e99a}
 .sub,.headright,.label,.small,.data,.foot{font-family:'Share Tech Mono',monospace}
@@ -65,7 +65,7 @@ html,body,[data-testid="stAppViewContainer"],.stApp{background:radial-gradient(e
 .label{font-size:11px;color:#b7c5a6;letter-spacing:1.4px}
 .value{font:800 clamp(24px,2.7vw,36px)/1.15 'Barlow Condensed',sans-serif;color:#eff5df;margin-top:9px}
 .msub{font:10px 'Share Tech Mono',monospace;color:#9eaf8b;margin-top:5px}
-.panel{box-sizing:border-box;background:linear-gradient(145deg,#202f1b,#111a10);border:1px solid #526641;border-top:4px solid #829c52;border-radius:8px;padding:17px 18px;min-height:clamp(310px,43vh,440px);height:100%;box-shadow:0 7px 20px #0006}
+.panel{box-sizing:border-box;background:linear-gradient(145deg,#202f1b,#111a10);border:1px solid #526641;border-top:4px solid #829c52;border-radius:8px;padding:19px 20px;min-height:clamp(320px,43vh,440px);height:100%;box-shadow:0 7px 20px #0006}
 .ptitle{font:800 clamp(18px,1.6vw,22px) 'Barlow Condensed',sans-serif;color:#d0e58d;letter-spacing:1.8px;border-bottom:1px solid #435438;padding-bottom:10px;margin-bottom:13px}
 .pill{display:inline-block;border:1px solid currentColor;border-radius:4px;padding:6px 10px;font:12px 'Share Tech Mono',monospace;letter-spacing:1px;margin:3px 0 12px}
 .good{color:var(--green)!important}.warn{color:var(--yellow)!important}.danger{color:var(--red)!important}.muted{color:var(--muted)!important}
@@ -77,10 +77,6 @@ html,body,[data-testid="stAppViewContainer"],.stApp{background:radial-gradient(e
 .event{border:1px solid #536642;border-left:6px solid #a7c568;background:#172315;border-radius:6px;padding:12px 15px;color:#dce8cb;font:12px 'Share Tech Mono',monospace}
 .event.danger{border-color:#a64b45;border-left-color:#ff6258;background:#321614;color:#ffc1bb}
 .foot{text-align:center;color:#8c9c79;font-size:10px;letter-spacing:1.4px;padding:6px}
-.flash{position:fixed;inset:0;z-index:999999;pointer-events:none;display:flex;align-items:center;justify-content:center;background:rgba(220,0,0,.24);box-shadow:inset 0 0 0 12px #ff2929,inset 0 0 120px #f00;animation:flashPulse .32s steps(2,end) infinite}
-.flashbox{background:#8f0808;border:4px solid #ffaaa3;border-radius:10px;padding:28px 42px;text-align:center;color:#fff;font:900 clamp(30px,5vw,68px)/1.2 'Barlow Condensed',sans-serif;letter-spacing:3px;box-shadow:0 0 60px #f00}
-.flashbox small{display:block;font:700 14px 'Share Tech Mono',monospace;letter-spacing:2px;margin-top:12px}
-@keyframes flashPulse{0%,100%{opacity:1}50%{opacity:.22}}
 @media(max-width:900px){.panel{min-height:260px}.headright{display:none}.block-container{padding:.5rem!important}}
 </style>
 """,
@@ -89,7 +85,7 @@ html,body,[data-testid="stAppViewContainer"],.stApp{background:radial-gradient(e
 
 
 def render_dashboard():
-    # Poll all paths used by the existing ESP32 sketch, plus the optional live-state path.
+    # Read Firebase records without deleting or changing anything in the database.
     soldier_data, soldier_ok = firebase_get(SOLDIER_ID)
     unknown_data, unknown_ok = firebase_get("Unknown_Cards")
     live_data, live_ok = firebase_get("RFID_Status/current")
@@ -98,66 +94,70 @@ def render_dashboard():
     unknown_data = as_dict(unknown_data)
     live_data = as_dict(live_data)
 
-    # Existing ESP32 code PATCHes {rfid:{uid,soldier,status,scan_time_ms}} at these paths.
     soldier_scan = as_dict(soldier_data.get("rfid"))
     unknown_scan = as_dict(unknown_data.get("rfid"))
+    records = {"live": live_data, "soldier": soldier_scan, "unknown": unknown_scan}
 
-    # Prefer the explicit live path when it contains a scan. Otherwise fall back to
-    # the two paths written by the original ESP32 sketch.
-    scan_candidates = []
-    if live_data.get("status"):
-        scan_candidates.append(live_data)
+    def scan_signature(item):
+        return tuple(str(item.get(key, "")) for key in
+                     ("uid", "soldier", "status", "scan_time_ms", "updated_at_ms"))
 
-    for candidate in (soldier_scan, unknown_scan):
-        if candidate.get("status"):
-            scan_candidates.append(candidate)
-
-    def scan_timestamp(item):
-        try:
-            return int(item.get("scan_time_ms") or item.get("updated_at_ms") or 0)
-        except (TypeError, ValueError):
-            return 0
-
-    if scan_candidates:
-        current_scan = max(scan_candidates, key=scan_timestamp)
-        raw_status = str(current_scan.get("status", "WAITING FOR SCAN")).upper()
-        uid = str(current_scan.get("uid") or "--")
-        holder = str(current_scan.get("soldier") or SOLDIER_ID)
-        # Accept common status spellings used by sketches.
-        if raw_status in ("DENIED", "UNAUTHORIZED", "ACCESS DENIED"):
-            rfid_status = "ACCESS DENIED"
-            rfid_class = "danger"
-            unauthorized = True
-        elif raw_status in ("AUTHORIZED", "ACCESS GRANTED"):
-            rfid_status = "AUTHORIZED"
-            rfid_class = "good"
-            unauthorized = False
-        else:
-            rfid_status = "WAITING FOR SCAN"
-            rfid_class = "muted"
-            unauthorized = False
+    # On a fresh dashboard session, existing Firebase scans become the baseline.
+    # They remain in Firebase but are not displayed as a new scan.
+    if "rfid_baseline" not in st.session_state:
+        st.session_state.rfid_baseline = {
+            name: scan_signature(item) for name, item in records.items()
+        }
+        st.session_state.active_scan = None
     else:
-        current_scan = {}
-        uid, holder = "--", SOLDIER_ID
+        changed_records = []
+        for name, item in records.items():
+            if item.get("status") and scan_signature(item) != st.session_state.rfid_baseline.get(name):
+                changed_records.append(item)
+                st.session_state.rfid_baseline[name] = scan_signature(item)
+
+        if changed_records:
+            def scan_timestamp(item):
+                try:
+                    return int(item.get("scan_time_ms") or item.get("updated_at_ms") or 0)
+                except (TypeError, ValueError):
+                    return 0
+            st.session_state.active_scan = max(changed_records, key=scan_timestamp).copy()
+
+    current_scan = st.session_state.active_scan
+    firebase_connected = soldier_ok or unknown_ok or live_ok
+
+    if current_scan:
+        raw_status = str(current_scan.get("status", "")).upper()
+        uid = str(current_scan.get("uid") or "--")
+        if raw_status in ("DENIED", "UNAUTHORIZED", "ACCESS DENIED"):
+            rfid_status, rfid_class, unauthorized = "ACCESS DENIED", "danger", True
+            holder = "UNAUTHORIZED USER"
+        elif raw_status in ("AUTHORIZED", "ACCESS GRANTED"):
+            rfid_status, rfid_class, unauthorized = "AUTHORIZED", "good", False
+            holder = str(current_scan.get("soldier") or SOLDIER_ID)
+        else:
+            rfid_status, rfid_class, unauthorized = "WAITING FOR SCAN", "muted", False
+            holder, uid = "WAITING", "--"
+    else:
+        uid, holder = "--", "WAITING"
         rfid_status, rfid_class, unauthorized = "WAITING FOR SCAN", "muted", False
 
-    # Detect a newly changed scan so the red flash happens once per unique event.
-    scan_key = "|".join(
-        str(current_scan.get(k, "")) for k in ("uid", "status", "scan_time_ms", "updated_at_ms")
-    )
-    if "last_scan_key" not in st.session_state:
-        st.session_state.last_scan_key = scan_key
-    if "flash_until" not in st.session_state:
-        st.session_state.flash_until = 0.0
-    if unauthorized and scan_key and scan_key != st.session_state.last_scan_key:
-        st.session_state.flash_until = time.monotonic() + 3.0
-    st.session_state.last_scan_key = scan_key
-    show_flash = unauthorized and time.monotonic() < st.session_state.flash_until
-
-    heart_rate = soldier_data.get("heart_rate", "--")
-    temperature = soldier_data.get("temperature", "--")
-    health_status = str(soldier_data.get("status", "NO DATA")).upper()
-    firebase_connected = soldier_ok or unknown_ok or live_ok
+    # Hide old sensor readings unless a newly scanned authorized card is active.
+    authorized = bool(current_scan) and rfid_status == "AUTHORIZED"
+    if authorized:
+        heart_rate = soldier_data.get("heart_rate", 0)
+        temperature = soldier_data.get("temperature", 0)
+        health_status = str(soldier_data.get("status", "NO DATA")).upper()
+        identification = SOLDIER_ID
+    elif unauthorized:
+        heart_rate, temperature = 0, 0
+        health_status = "INVALID"
+        identification = "UNAUTHORIZED USER"
+    else:
+        heart_rate, temperature = 0, 0
+        health_status = "WAITING FOR SCAN"
+        identification = "WAITING FOR SCAN"
 
     # Location is browser/computer location, not the helmet's NEO-6M GPS.
     location = streamlit_geolocation()
@@ -187,7 +187,15 @@ def render_dashboard():
         )
 
     health_abnormal = health_status in ("HEALTH ALERT", "CRITICAL")
-    if health_status == "CRITICAL":
+    if unauthorized:
+        ai_prediction, risk = "INVALID", "INVALID"
+        mission = "ACCESS DENIED"
+    elif not authorized:
+        ai_prediction, risk = "WAITING", "WAITING"
+        mission = "WAITING FOR SCAN"
+    if unauthorized or not authorized:
+        pass
+    elif health_status == "CRITICAL":
         ai_prediction, risk = "CRITICAL CONDITION", "CRITICAL RISK"
     elif health_status == "HEALTH ALERT":
         ai_prediction, risk = "ABNORMAL PATTERN", "ELEVATED RISK"
@@ -196,7 +204,9 @@ def render_dashboard():
     else:
         ai_prediction, risk = "WAITING FOR DATA", "UNKNOWN"
 
-    if health_status == "NO DATA":
+    if unauthorized or not authorized:
+        pass
+    elif health_status == "NO DATA":
         mission = "AWAITING SENSOR DATA"
     elif health_abnormal and geofence == "OUTSIDE ZONE":
         mission = "CRITICAL ALERT"
@@ -219,20 +229,14 @@ def render_dashboard():
         unsafe_allow_html=True,
     )
 
-    if show_flash:
-        st.markdown(
-            '<div class="flash"><div class="flashbox">🚨 ACCESS DENIED 🚨'
-            '<small>UNAUTHORIZED RFID CARD DETECTED</small></div></div>',
-            unsafe_allow_html=True,
-        )
 
     metrics = [
-        ("SOLDIER IDENTIFICATION", SOLDIER_ID, "ACTIVE HELMET PROFILE"),
-        ("HEART RATE", f"{heart_rate} BPM", "LIVE FIREBASE SENSOR VALUE"),
-        ("TEMPERATURE", f"{temperature} °C", "FIREBASE SENSOR VALUE"),
+        ("SOLDIER IDENTIFICATION", identification, "RFID AUTHENTICATION"),
+        ("HEART RATE", f"{heart_rate} BPM", "LIVE FIREBASE SENSOR VALUE" if authorized else "NO AUTHORIZED SENSOR DATA"),
+        ("TEMPERATURE", f"{temperature} °C", "FIREBASE SENSOR VALUE" if authorized else "NO AUTHORIZED SENSOR DATA"),
         ("MISSION STATUS", mission, "CURRENT SYSTEM CONDITION"),
     ]
-    cols = st.columns(4, gap="small")
+    cols = st.columns(4, gap="medium")
     for col, (label, value, sub) in zip(cols, metrics):
         with col:
             st.markdown(
@@ -241,7 +245,7 @@ def render_dashboard():
                 unsafe_allow_html=True,
             )
 
-    left, middle, right = st.columns([1, 1, 1], gap="small")
+    left, middle, right = st.columns([1, 1, 1], gap="medium")
     with left:
         st.markdown(
             f'<div class="panel"><div class="ptitle">📍 GPS / GEO-FENCE LOCATION</div>'
@@ -320,7 +324,7 @@ def render_dashboard():
         st.write("RFID_Status/current path:", "OK" if live_ok else "FAILED")
         st.write("Latest selected RFID record:", current_scan or "No scan record found")
         st.caption(
-            "This dashboard checks all three paths every 2 seconds. "
+            "This dashboard checks all three paths every 2 seconds. Existing records at page load are treated as old baseline data; only later changes are displayed. "
             "If a card scan is written to a different Firebase path, tell me the exact path."
         )
 
