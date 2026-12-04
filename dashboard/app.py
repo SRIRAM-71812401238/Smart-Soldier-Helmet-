@@ -74,6 +74,13 @@ html,body,[data-testid="stAppViewContainer"],.stApp{background:radial-gradient(e
 .data{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid #3c4b31;padding:10px 0;font-size:12px;color:#c3cfb6}
 .data b{color:#f0f4e8;text-align:right}
 .alert{border:1px solid #9b4842;border-left:6px solid #f0645c;background:linear-gradient(90deg,#451916,#241310);border-radius:6px;padding:13px 16px;color:#ffd0cb;font:700 13px 'Share Tech Mono',monospace;margin-top:12px}
+
+.access-overlay{position:fixed;inset:0;z-index:999999;background:rgba(0,0,0,.48);display:flex;align-items:center;justify-content:center;padding:20px;pointer-events:none}
+.access-overlay-card{width:min(620px,92vw);text-align:center;padding:30px 26px;border:2px solid #ff5148;border-top:7px solid #ff5148;border-radius:10px;background:rgba(35,8,8,.88);box-shadow:0 0 28px rgba(255,45,45,.42),inset 0 0 24px rgba(255,45,45,.08);backdrop-filter:blur(5px);animation:accessPulse 1.6s ease-in-out infinite alternate}
+.access-overlay-title{font:900 clamp(34px,5vw,58px)/1 'Barlow Condensed',sans-serif;letter-spacing:3px;color:#ff625b;text-shadow:0 0 14px rgba(255,50,50,.65)}
+.access-overlay-sub{font:700 clamp(13px,1.7vw,17px) 'Share Tech Mono',monospace;letter-spacing:1.5px;color:#ffe0dd;margin-top:14px}
+.access-overlay-status{font:700 12px 'Share Tech Mono',monospace;letter-spacing:2px;color:#ff8a83;margin-top:18px}
+@keyframes accessPulse{from{box-shadow:0 0 18px rgba(255,45,45,.25),inset 0 0 18px rgba(255,45,45,.04)}to{box-shadow:0 0 36px rgba(255,45,45,.58),inset 0 0 26px rgba(255,45,45,.12)}}
 .event{border:1px solid #536642;border-left:6px solid #a7c568;background:#172315;border-radius:6px;padding:12px 15px;color:#dce8cb;font:12px 'Share Tech Mono',monospace}
 .event.danger{border-color:#a64b45;border-left-color:#ff6258;background:#321614;color:#ffc1bb}
 .foot{text-align:center;color:#8c9c79;font-size:10px;letter-spacing:1.4px;padding:6px}
@@ -130,15 +137,7 @@ def render_dashboard():
     if current_scan:
         raw_status = str(current_scan.get("status", "")).upper()
         uid = str(current_scan.get("uid") or "--")
-        # Treat common Firebase status labels as an unauthorized scan.
-        # This changes only RFID status recognition; the existing red warning UI is preserved.
-        is_unauthorized = (
-            raw_status in ("DENIED", "UNAUTHORIZED", "ACCESS DENIED")
-            or "UNAUTHORIZED" in raw_status
-            or "DENIED" in raw_status
-            or "NOT AUTHORIZED" in raw_status
-        )
-        if is_unauthorized:
+        if raw_status in ("DENIED", "UNAUTHORIZED", "ACCESS DENIED"):
             rfid_status, rfid_class, unauthorized = "ACCESS DENIED", "danger", True
             holder = "UNAUTHORIZED USER"
         elif raw_status in ("AUTHORIZED", "ACCESS GRANTED"):
@@ -150,6 +149,18 @@ def render_dashboard():
     else:
         uid, holder = "--", "WAITING"
         rfid_status, rfid_class, unauthorized = "WAITING FOR SCAN", "muted", False
+
+
+    if unauthorized:
+        st.markdown(
+            '<div class="access-overlay">'
+            '<div class="access-overlay-card">'
+            '<div class="access-overlay-title">ACCESS DENIED</div>'
+            '<div class="access-overlay-sub">UNAUTHORIZED ACCESS</div>'
+            '<div class="access-overlay-status">UNKNOWN RFID CARD DETECTED&nbsp; • &nbsp;AUTHENTICATION FAILED</div>'
+            '</div></div>',
+            unsafe_allow_html=True,
+        )
 
     # Hide old sensor readings unless a newly scanned authorized card is active.
     authorized = bool(current_scan) and rfid_status == "AUTHORIZED"
