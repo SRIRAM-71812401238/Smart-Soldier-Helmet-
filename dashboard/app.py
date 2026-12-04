@@ -81,7 +81,53 @@ html,body,[data-testid="stAppViewContainer"],.stApp{background:radial-gradient(e
 .flashbox{background:#8f0808;border:4px solid #ffaaa3;border-radius:10px;padding:28px 42px;text-align:center;color:#fff;font:900 clamp(30px,5vw,68px)/1.2 'Barlow Condensed',sans-serif;letter-spacing:3px;box-shadow:0 0 60px #f00}
 .flashbox small{display:block;font:700 14px 'Share Tech Mono',monospace;letter-spacing:2px;margin-top:12px}
 @keyframes flashPulse{0%,100%{opacity:1}50%{opacity:.22}}
-@media(max-width:900px){.panel{min-height:260px}.headright{display:none}.block-container{padding:.5rem!important}}
+
+/* Responsive layout: desktop, tablet and phone */
+*{box-sizing:border-box}
+img,svg,iframe{max-width:100%}
+.stMarkdown,.element-container{min-width:0}
+.data span,.data b{overflow-wrap:anywhere;word-break:break-word}
+@media(min-width:1200px){
+  .block-container{padding:1rem clamp(1rem,2vw,2rem) .7rem!important}
+  .panel{min-height:clamp(340px,48vh,520px);padding:clamp(16px,1.4vw,24px)}
+  .metric{min-height:clamp(112px,15vh,150px);padding:clamp(13px,1.2vw,20px)}
+}
+@media(max-width:1100px){
+  .block-container{padding:.75rem!important}
+  .head{padding:13px 15px}
+  .headright{font-size:10px}
+  .panel{min-height:300px;padding:14px}
+  .value{font-size:clamp(22px,3vw,32px)}
+}
+@media(max-width:700px){
+  .block-container{padding:.5rem .55rem!important}
+  [data-testid="stHorizontalBlock"]{flex-wrap:wrap!important;gap:.55rem!important}
+  [data-testid="stHorizontalBlock"]>[data-testid="column"]{
+    flex:1 1 100%!important;width:100%!important;min-width:100%!important;
+  }
+  .head{padding:12px;gap:8px}
+  .brand{font-size:clamp(23px,7vw,32px);letter-spacing:1px}
+  .sub{font-size:9px;letter-spacing:.7px;line-height:1.4}
+  .headright{display:none}
+  .metric{min-height:92px;padding:11px 12px}
+  .label{font-size:10px}
+  .value{font-size:clamp(25px,8vw,34px)}
+  .msub{font-size:9px}
+  .panel{min-height:0!important;height:auto!important;padding:14px;margin-bottom:4px}
+  .ptitle{font-size:19px;letter-spacing:1px}
+  .data{font-size:11px;gap:8px}
+  .small{font-size:11px}
+  .flash{padding:12px;box-shadow:inset 0 0 0 6px #ff2929,inset 0 0 60px #f00}
+  .flashbox{padding:22px 15px;font-size:clamp(28px,9vw,44px)}
+  .flashbox small{font-size:11px;line-height:1.5}
+}
+@media(min-width:701px) and (max-width:1100px){
+  [data-testid="stHorizontalBlock"]{flex-wrap:wrap!important}
+  [data-testid="stHorizontalBlock"]>[data-testid="column"]{
+    min-width:calc(50% - .5rem)!important;flex:1 1 calc(50% - .5rem)!important;
+  }
+}
+
 </style>
 """,
     unsafe_allow_html=True,
@@ -215,7 +261,7 @@ def render_dashboard():
         f'<div class="head"><div><div class="brand">🪖 SMART SOLDIER HELMET</div>'
         f'<div class="sub">AI-ENABLED FIELD SAFETY  /  TACTICAL COMMAND CENTER</div></div>'
         f'<div class="headright">● LIVE MONITORING<br>{now}<br>FIREBASE: '
-        f'<span class="{firebase_class}">{firebase_label}</span><br>AUTO-REFRESH: 2 SEC</div></div>',
+        f'<span class="{firebase_class}">{firebase_label}</span><br>UPDATE: MANUAL</div></div>',
         unsafe_allow_html=True,
     )
 
@@ -320,23 +366,10 @@ def render_dashboard():
         st.write("RFID_Status/current path:", "OK" if live_ok else "FAILED")
         st.write("Latest selected RFID record:", current_scan or "No scan record found")
         st.caption(
-            "This dashboard checks all three paths every 2 seconds. "
+            "Firebase is checked only when the page loads or you press CHECK LATEST DATA. "
             "If a card scan is written to a different Firebase path, tell me the exact path."
         )
 
 
-# Streamlit fragments rerun this dashboard automatically without requiring a browser refresh.
-if hasattr(st, "fragment"):
-    @st.fragment(run_every="2s")
-    def live_dashboard():
-        render_dashboard()
-
-    live_dashboard()
-else:
-    st.warning(
-        "Your Streamlit version does not support automatic fragment refresh. "
-        "Update Streamlit with: py -m pip install --upgrade streamlit"
-    )
-    if st.button("Refresh dashboard now"):
-        st.rerun()
-    render_dashboard()
+# Firebase is read once per page load. No automatic or manual refresh control.
+render_dashboard()
