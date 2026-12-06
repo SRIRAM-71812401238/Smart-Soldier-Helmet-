@@ -76,7 +76,8 @@ html,body,[data-testid="stAppViewContainer"],.stApp{background:radial-gradient(e
 .alert{border:1px solid #9b4842;border-left:6px solid #f0645c;background:linear-gradient(90deg,#451916,#241310);border-radius:6px;padding:13px 16px;color:#ffd0cb;font:700 13px 'Share Tech Mono',monospace;margin-top:12px}
 
 .access-overlay{position:fixed;inset:0;z-index:999999;background:rgba(0,0,0,.48);display:flex;align-items:center;justify-content:center;padding:20px;pointer-events:none}
-.access-overlay-card{width:min(620px,92vw);text-align:center;padding:30px 26px;border:2px solid #ff5148;border-top:7px solid #ff5148;border-radius:10px;background:rgba(35,8,8,.88);box-shadow:0 0 28px rgba(255,45,45,.42),inset 0 0 24px rgba(255,45,45,.08);backdrop-filter:blur(5px);animation:accessPulse 1.6s ease-in-out infinite alternate}
+.access-overlay-card{width:min(620px,92vw);text-align:center;padding:30px 26px;border:2px solid #ff5148;border-top:7px solid #ff5148;border-radius:10px;background:rgba(35,8,8,.88);box-shadow:0 0 28px rgba(255,45,45,.42),inset 0 0 24px rgba(255,45,45,.08);backdrop-filter:blur(5px)}
+.access-overlay-card.blinking{animation:accessPulse .45s ease-in-out infinite alternate}
 .access-overlay-title{font:900 clamp(34px,5vw,58px)/1 'Barlow Condensed',sans-serif;letter-spacing:3px;color:#ff625b;text-shadow:0 0 14px rgba(255,50,50,.65)}
 .access-overlay-sub{font:700 clamp(13px,1.7vw,17px) 'Share Tech Mono',monospace;letter-spacing:1.5px;color:#ffe0dd;margin-top:14px}
 .access-overlay-status{font:700 12px 'Share Tech Mono',monospace;letter-spacing:2px;color:#ff8a83;margin-top:18px}
@@ -151,16 +152,30 @@ def render_dashboard():
         rfid_status, rfid_class, unauthorized = "WAITING FOR SCAN", "muted", False
 
 
+    # Blink only for the first 3.5 seconds of each unauthorized scan.
+    # Keep the red alert visible after the blinking stops.
     if unauthorized:
+        current_unauthorized_signature = scan_signature(current_scan)
+        if st.session_state.get("unauthorized_animation_signature") != current_unauthorized_signature:
+            st.session_state.unauthorized_animation_signature = current_unauthorized_signature
+            st.session_state.unauthorized_animation_started = time.time()
+
+        animation_started = st.session_state.get("unauthorized_animation_started", time.time())
+        should_blink = (time.time() - animation_started) < 3.5
+        overlay_card_class = "access-overlay-card blinking" if should_blink else "access-overlay-card"
+
         st.markdown(
             '<div class="access-overlay">'
-            '<div class="access-overlay-card">'
+            f'<div class="{overlay_card_class}">'
             '<div class="access-overlay-title">ACCESS DENIED</div>'
             '<div class="access-overlay-sub">UNAUTHORIZED ACCESS</div>'
             '<div class="access-overlay-status">UNKNOWN RFID CARD DETECTED&nbsp; • &nbsp;AUTHENTICATION FAILED</div>'
             '</div></div>',
             unsafe_allow_html=True,
         )
+    else:
+        st.session_state.pop("unauthorized_animation_signature", None)
+        st.session_state.pop("unauthorized_animation_started", None)
 
     # Hide old sensor readings unless a newly scanned authorized card is active.
     authorized = bool(current_scan) and rfid_status == "AUTHORIZED"
