@@ -1,380 +1,434 @@
 import math
-import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 import requests
 import streamlit as st
-from streamlit_geolocation import streamlit_geolocation
+import streamlit.components.v1 as components
 
+# ============================================================
+# PAGE CONFIG
+# ============================================================
 st.set_page_config(
-    page_title="Smart Soldier Helmet | Tactical Command Center",
+    page_title="Smart Soldier Helmet",
     page_icon="🪖",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
 FIREBASE_URL = "https://smart-soldier-helmet-default-rtdb.firebaseio.com"
-SOLDIER_ID = "Soldier_001"
+SOLDIER_NAMES = {
+    "Soldier_001": "SOLDIER 1",
+    "Soldier_002": "SOLDIER 2",
+}
+REQUEST_TIMEOUT = 5
+REFRESH_SECONDS = 5
+
 ZONE_LATITUDE = 11.101802
 ZONE_LONGITUDE = 76.966400
-ZONE_RADIUS = 300
-REQUEST_TIMEOUT = 4
+ZONE_RADIUS_METERS = 300
+
+# ESP32 firmware must listen to this path and acknowledge the request.
+RESET_REQUEST_PATH = "/System_Control/reset_request"
+RESET_ACK_PATH = "/System_Control/reset_ack"
+
+
+# ============================================================
+# FIREBASE HELPERS
+# ============================================================
+def firebase_request(method, path, payload=None):
+    url = f"{FIREBASE_URL}{path}.json"
+    try:
+        response = requests.request(
+            method,
+            url,
+            json=payload,
+            timeout=REQUEST_TIMEOUT,
+        )
+        response.raise_for_status()
+        return response.json(), None
+    except requests.RequestException as exc:
+        return None, str(exc)
 
 
 def firebase_get(path):
-    """Read one Firebase RTDB path. Return (data, success)."""
+    return firebase_request("GET", path)
+
+
+def firebase_put(path, payload):
+    return firebase_request("PUT", path, payload)
+
+
+def safe_float(value):
     try:
-        response = requests.get(
-            f"{FIREBASE_URL}/{path}.json", timeout=REQUEST_TIMEOUT
-        )
-        response.raise_for_status()
-        return response.json(), True
-    except (requests.RequestException, ValueError):
-        return None, False
-
-
-def as_dict(value):
-    return value if isinstance(value, dict) else {}
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def distance_m(lat1, lon1, lat2, lon2):
-    earth_radius = 6_371_000
+    radius = 6371000
     p1, p2 = math.radians(lat1), math.radians(lat2)
     dp = math.radians(lat2 - lat1)
     dl = math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return earth_radius * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    a = (
+        math.sin(dp / 2) ** 2
+        + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    )
+    return 2 * radius * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
+def top_card(label, value, note):
+    st.markdown(
+        f"""
+        <div class="top-card">
+            <div class="card-label">{label}</div>
+            <div class="card-value">{value}</div>
+            <div class="card-note">{note}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def show_waiting(message="Scan an authorized soldier RFID card to begin monitoring."):
+    st.markdown(
+        f"""
+        <div class="status-pill status-wait">WAITING FOR SCAN</div>
+        <div class="big-status">WAITING FOR AUTHENTICATION</div>
+        <div class="small-mono">{message}</div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+# ============================================================
+# PAGE-LOAD RESET
+# This runs once for a new Streamlit browser session, not every
+# 5-second fragment refresh. ESP32 must process and acknowledge it.
+# ============================================================
+if "helmet_reset_request_id" not in st.session_state:
+    request_id = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
+    reset_payload = {
+        "command": "RESET_TO_WAITING",
+        "request_id": request_id,
+        "requested_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    _, reset_error = firebase_put(RESET_REQUEST_PATH, reset_payload)
+
+    st.session_state.helmet_reset_request_id = request_id
+    st.session_state.helmet_reset_pending = True
+    st.session_state.helmet_reset_error = reset_error
+
+
+# ============================================================
+# MILITARY DASHBOARD STYLE
+# ============================================================
 st.markdown(
     """
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700;800;900&family=Share+Tech+Mono&display=swap');
-:root{--line:#526641;--olive:#b4ca70;--text:#edf3e3;--muted:#b1bea2;--red:#ff7168;--yellow:#ecd078;--green:#9cdb91}
-html,body,[data-testid="stAppViewContainer"],.stApp{background:radial-gradient(ellipse at 10% 0%,#29391f 0%,transparent 38%),linear-gradient(135deg,#080c07,#111b0f 55%,#080c07)!important;color:var(--text)!important}
-[data-testid="stHeader"],footer,#MainMenu,[data-testid="stSidebar"]{display:none!important}
-.block-container{max-width:100%!important;padding:.75rem 1.15rem .45rem!important}
-[data-testid="stVerticalBlock"]{gap:.9rem!important}
-[data-testid="stHorizontalBlock"]{align-items:stretch!important;gap:1rem!important}
-.head{display:flex;justify-content:space-between;align-items:center;gap:16px;background:linear-gradient(100deg,#2a3b20,#111a0f);border:1px solid #637b48;border-left:7px solid var(--olive);border-radius:7px;padding:15px 21px;box-shadow:0 8px 24px #0007}
-.brand{font:900 clamp(27px,3vw,39px)/1 'Barlow Condensed',sans-serif;letter-spacing:2px;color:#d8e99a}
-.sub,.headright,.label,.small,.data,.foot{font-family:'Share Tech Mono',monospace}
-.sub{font-size:11px;color:#c1cdaa;letter-spacing:1.5px;margin-top:5px}
-.headright{text-align:right;color:#d2dfc0;font-size:11px;line-height:1.6}
-.metric{background:linear-gradient(145deg,#26351f,#141e12);border:1px solid var(--line);border-top:4px solid #819b52;border-radius:7px;padding:14px 16px;min-height:112px;box-shadow:0 6px 17px #0005}
-.label{font-size:11px;color:#b7c5a6;letter-spacing:1.4px}
-.value{font:800 clamp(24px,2.7vw,36px)/1.15 'Barlow Condensed',sans-serif;color:#eff5df;margin-top:9px}
-.msub{font:10px 'Share Tech Mono',monospace;color:#9eaf8b;margin-top:5px}
-.panel{box-sizing:border-box;background:linear-gradient(145deg,#202f1b,#111a10);border:1px solid #526641;border-top:4px solid #829c52;border-radius:8px;padding:19px 20px;min-height:clamp(320px,43vh,440px);height:100%;box-shadow:0 7px 20px #0006}
-.ptitle{font:800 clamp(18px,1.6vw,22px) 'Barlow Condensed',sans-serif;color:#d0e58d;letter-spacing:1.8px;border-bottom:1px solid #435438;padding-bottom:10px;margin-bottom:13px}
-.pill{display:inline-block;border:1px solid currentColor;border-radius:4px;padding:6px 10px;font:12px 'Share Tech Mono',monospace;letter-spacing:1px;margin:3px 0 12px}
-.good{color:var(--green)!important}.warn{color:var(--yellow)!important}.danger{color:var(--red)!important}.muted{color:var(--muted)!important}
-.big{font:800 clamp(25px,2.5vw,34px) 'Barlow Condensed',sans-serif;color:var(--text);margin:9px 0}
-.small{font-size:12px;line-height:1.75;color:#c0cbb4}
-.data{display:flex;justify-content:space-between;gap:12px;border-bottom:1px solid #3c4b31;padding:10px 0;font-size:12px;color:#c3cfb6}
-.data b{color:#f0f4e8;text-align:right}
-.alert{border:1px solid #9b4842;border-left:6px solid #f0645c;background:linear-gradient(90deg,#451916,#241310);border-radius:6px;padding:13px 16px;color:#ffd0cb;font:700 13px 'Share Tech Mono',monospace;margin-top:12px}
-
-.access-overlay{position:fixed;inset:0;z-index:999999;background:rgba(0,0,0,.48);display:flex;align-items:center;justify-content:center;padding:20px;pointer-events:none}
-.access-overlay-card{width:min(620px,92vw);text-align:center;padding:30px 26px;border:2px solid #ff5148;border-top:7px solid #ff5148;border-radius:10px;background:rgba(35,8,8,.88);box-shadow:0 0 28px rgba(255,45,45,.42),inset 0 0 24px rgba(255,45,45,.08);backdrop-filter:blur(5px)}
-.access-overlay-card.blinking{animation:accessPulse .45s ease-in-out infinite alternate}
-.access-overlay-title{font:900 clamp(34px,5vw,58px)/1 'Barlow Condensed',sans-serif;letter-spacing:3px;color:#ff625b;text-shadow:0 0 14px rgba(255,50,50,.65)}
-.access-overlay-sub{font:700 clamp(13px,1.7vw,17px) 'Share Tech Mono',monospace;letter-spacing:1.5px;color:#ffe0dd;margin-top:14px}
-.access-overlay-status{font:700 12px 'Share Tech Mono',monospace;letter-spacing:2px;color:#ff8a83;margin-top:18px}
-@keyframes accessPulse{from{box-shadow:0 0 18px rgba(255,45,45,.25),inset 0 0 18px rgba(255,45,45,.04)}to{box-shadow:0 0 36px rgba(255,45,45,.58),inset 0 0 26px rgba(255,45,45,.12)}}
-.event{border:1px solid #536642;border-left:6px solid #a7c568;background:#172315;border-radius:6px;padding:12px 15px;color:#dce8cb;font:12px 'Share Tech Mono',monospace}
-.event.danger{border-color:#a64b45;border-left-color:#ff6258;background:#321614;color:#ffc1bb}
-.foot{text-align:center;color:#8c9c79;font-size:10px;letter-spacing:1.4px;padding:6px}
-@media(max-width:900px){.panel{min-height:260px}.headright{display:none}.block-container{padding:.5rem!important}}
+:root{--army:#a6b85b;--bright:#d4e58a;--line:#465637;--text:#e5eadc}
+html,body,[data-testid="stAppViewContainer"],.stApp{background:#090e08;color:var(--text)}
+[data-testid="stHeader"]{height:0;visibility:hidden}
+[data-testid="stToolbar"]{visibility:hidden;height:0}
+[data-testid="stDecoration"]{display:none}
+.block-container{max-width:1800px;padding:12px 16px 6px 16px!important}
+.stApp{background:radial-gradient(ellipse at 12% 0%,rgba(111,132,61,.18),transparent 34%),linear-gradient(145deg,#090d08,#11170f 55%,#080b07)}
+p,label,.stMarkdown{color:var(--text)}
+.command-header{display:flex;justify-content:space-between;align-items:center;gap:16px;background:linear-gradient(110deg,#24321d,#11190f);border:1px solid #596d3b;border-left:7px solid var(--army);border-radius:5px;padding:13px 24px;margin:0 0 9px 0;min-height:82px}
+.command-title{font-family:'Barlow Condensed',sans-serif;font-size:clamp(27px,3vw,40px);font-weight:900;color:var(--bright);letter-spacing:2px;line-height:1}
+.command-subtitle{font-family:'Share Tech Mono',monospace;font-size:10px;color:#c0c9ad;letter-spacing:1.7px;margin-top:5px}
+.header-right{text-align:right;font-family:'Share Tech Mono',monospace;font-size:10px;line-height:1.7;color:#d0dda9;white-space:nowrap}
+.top-card{background:linear-gradient(145deg,#20291b,#141b12);border:1px solid var(--line);border-top:3px solid #71864a;border-radius:5px;padding:11px 15px;height:94px;overflow:hidden}
+.card-label{font-family:'Share Tech Mono',monospace;color:#aab69a;font-size:10px;letter-spacing:1.5px;text-transform:uppercase}
+.card-value{font-family:'Barlow Condensed',sans-serif;color:#eff4df;font-size:clamp(22px,2.3vw,34px);font-weight:800;line-height:1.15;margin-top:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card-note{font-family:'Share Tech Mono',monospace;color:#a6b58d;font-size:9px;letter-spacing:.7px;margin-top:4px}
+.panel{background:linear-gradient(145deg,rgba(29,39,25,.98),rgba(15,22,14,.98));border:1px solid #4b5c39;border-top:3px solid #71864a;border-radius:5px;padding:12px 15px;min-height:335px;height:100%;overflow:hidden}
+.panel-title{font-family:'Barlow Condensed',sans-serif;font-size:clamp(16px,1.7vw,23px);font-weight:800;color:var(--bright);letter-spacing:1.1px;text-transform:uppercase;border-bottom:1px solid #465637;padding-bottom:8px;margin-bottom:9px;white-space:normal}
+.status-pill{display:inline-block;border:1px solid #71925a;border-radius:3px;padding:5px 9px;font-family:'Share Tech Mono',monospace;font-size:10px;letter-spacing:1px;color:#a8dc91;margin:1px 0 8px}
+.status-denied{border-color:#a54c45;color:#ffaaa0;background:#301616}
+.status-wait{border-color:#8c8146;color:#e5d58b;background:#2b2713}
+.big-status{font-family:'Barlow Condensed',sans-serif;font-size:clamp(21px,2vw,29px);font-weight:800;color:#f0f4df;line-height:1.1;margin:6px 0}
+.small-mono{font-family:'Share Tech Mono',monospace;font-size:10px;line-height:1.6;color:#c2cbb6}
+.data-row{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid #394631;padding:8px 0;font-family:'Share Tech Mono',monospace;font-size:10px;color:#c3ccb8}
+.data-row b{color:#f0f4df;text-align:right}
+.bottom-strip{border:1px solid #465637;border-left:5px solid #a6b85b;border-radius:4px;padding:7px 12px;margin-top:7px;background:#172116;font-family:'Share Tech Mono',monospace;font-size:10px;color:#d2dfb9}
+.footer{text-align:center;color:#82906e;font-family:'Share Tech Mono',monospace;font-size:9px;letter-spacing:1.3px;padding:6px 0 0}
+iframe{border:1px solid #566a3c;border-radius:4px}
+@media(max-width:900px){.panel{min-height:300px}.command-header{align-items:flex-start}.header-right{font-size:8px}}
 </style>
 """,
     unsafe_allow_html=True,
 )
 
 
-def render_dashboard():
-    # Read Firebase records without deleting or changing anything in the database.
-    soldier_data, soldier_ok = firebase_get(SOLDIER_ID)
-    unknown_data, unknown_ok = firebase_get("Unknown_Cards")
-    live_data, live_ok = firebase_get("RFID_Status/current")
+# ============================================================
+# LIVE DASHBOARD
+# ============================================================
+@st.fragment(run_every=f"{REFRESH_SECONDS}s")
+def live_dashboard():
+    now = datetime.now().strftime("%d %b %Y | %H:%M:%S")
 
-    soldier_data = as_dict(soldier_data)
-    unknown_data = as_dict(unknown_data)
-    live_data = as_dict(live_data)
+    # While the ESP32 reset is pending, do not read or show old soldier data.
+    if st.session_state.get("helmet_reset_pending", True):
+        ack, ack_error = firebase_get(RESET_ACK_PATH)
+        expected_id = st.session_state.helmet_reset_request_id
 
-    soldier_scan = as_dict(soldier_data.get("rfid"))
-    unknown_scan = as_dict(unknown_data.get("rfid"))
-    records = {"live": live_data, "soldier": soldier_scan, "unknown": unknown_scan}
-
-    def scan_signature(item):
-        return tuple(str(item.get(key, "")) for key in
-                     ("uid", "soldier", "status", "scan_time_ms", "updated_at_ms"))
-
-    # On a fresh dashboard session, existing Firebase scans become the baseline.
-    # They remain in Firebase but are not displayed as a new scan.
-    if "rfid_baseline" not in st.session_state:
-        st.session_state.rfid_baseline = {
-            name: scan_signature(item) for name, item in records.items()
-        }
-        st.session_state.active_scan = None
-    else:
-        changed_records = []
-        for name, item in records.items():
-            if item.get("status") and scan_signature(item) != st.session_state.rfid_baseline.get(name):
-                changed_records.append(item)
-                st.session_state.rfid_baseline[name] = scan_signature(item)
-
-        if changed_records:
-            def scan_timestamp(item):
-                try:
-                    return int(item.get("scan_time_ms") or item.get("updated_at_ms") or 0)
-                except (TypeError, ValueError):
-                    return 0
-            st.session_state.active_scan = max(changed_records, key=scan_timestamp).copy()
-
-    current_scan = st.session_state.active_scan
-    firebase_connected = soldier_ok or unknown_ok or live_ok
-
-    if current_scan:
-        raw_status = str(current_scan.get("status", "")).upper()
-        uid = str(current_scan.get("uid") or "--")
-        if raw_status in ("DENIED", "UNAUTHORIZED", "ACCESS DENIED"):
-            rfid_status, rfid_class, unauthorized = "ACCESS DENIED", "danger", True
-            holder = "UNAUTHORIZED USER"
-        elif raw_status in ("AUTHORIZED", "ACCESS GRANTED"):
-            rfid_status, rfid_class, unauthorized = "AUTHORIZED", "good", False
-            holder = str(current_scan.get("soldier") or SOLDIER_ID)
+        if isinstance(ack, dict) and ack.get("request_id") == expected_id:
+            st.session_state.helmet_reset_pending = False
         else:
-            rfid_status, rfid_class, unauthorized = "WAITING FOR SCAN", "muted", False
-            holder, uid = "WAITING", "--"
-    else:
-        uid, holder = "--", "WAITING"
-        rfid_status, rfid_class, unauthorized = "WAITING FOR SCAN", "muted", False
-
-
-    # Blink only for the first 3.5 seconds of each unauthorized scan.
-    # Keep the red alert visible after the blinking stops.
-    if unauthorized:
-        current_unauthorized_signature = scan_signature(current_scan)
-        if st.session_state.get("unauthorized_animation_signature") != current_unauthorized_signature:
-            st.session_state.unauthorized_animation_signature = current_unauthorized_signature
-            st.session_state.unauthorized_animation_started = time.time()
-
-        animation_started = st.session_state.get("unauthorized_animation_started", time.time())
-        should_blink = (time.time() - animation_started) < 3.5
-        overlay_card_class = "access-overlay-card blinking" if should_blink else "access-overlay-card"
-
-        st.markdown(
-            '<div class="access-overlay">'
-            f'<div class="{overlay_card_class}">'
-            '<div class="access-overlay-title">ACCESS DENIED</div>'
-            '<div class="access-overlay-sub">UNAUTHORIZED ACCESS</div>'
-            '<div class="access-overlay-status">UNKNOWN RFID CARD DETECTED&nbsp; • &nbsp;AUTHENTICATION FAILED</div>'
-            '</div></div>',
-            unsafe_allow_html=True,
-        )
-    else:
-        st.session_state.pop("unauthorized_animation_signature", None)
-        st.session_state.pop("unauthorized_animation_started", None)
-
-    # Hide old sensor readings unless a newly scanned authorized card is active.
-    authorized = bool(current_scan) and rfid_status == "AUTHORIZED"
-    if authorized:
-        heart_rate = soldier_data.get("heart_rate", 0)
-        temperature = soldier_data.get("temperature", 0)
-        health_status = str(soldier_data.get("status", "NO DATA")).upper()
-        identification = SOLDIER_ID
-    elif unauthorized:
-        heart_rate, temperature = 0, 0
-        health_status = "INVALID"
-        identification = "UNAUTHORIZED USER"
-    else:
-        heart_rate, temperature = 0, 0
-        health_status = "WAITING FOR SCAN"
-        identification = "WAITING FOR SCAN"
-
-    # Location is browser/computer location, not the helmet's NEO-6M GPS.
-    location = streamlit_geolocation()
-    location_detected = bool(
-        location
-        and location.get("latitude") is not None
-        and location.get("longitude") is not None
-    )
-    if location_detected:
-        lat, lon = float(location["latitude"]), float(location["longitude"])
-        accuracy = location.get("accuracy")
-        distance = distance_m(ZONE_LATITUDE, ZONE_LONGITUDE, lat, lon)
-        geofence = "INSIDE ZONE" if distance <= ZONE_RADIUS else "OUTSIDE ZONE"
-        geo_class = "good" if distance <= ZONE_RADIUS else "danger"
-        location_html = (
-            f'<div class="data"><span>LATITUDE</span><b>{lat:.6f}</b></div>'
-            f'<div class="data"><span>LONGITUDE</span><b>{lon:.6f}</b></div>'
-            f'<div class="data"><span>DISTANCE TO SAFE ZONE</span><b>{distance:.0f} m</b></div>'
-            f'<div class="data"><span>ACCURACY</span><b>{float(accuracy):.0f} m</b></div>'
-        )
-    else:
-        geofence, geo_class = "LOCATION WAITING", "warn"
-        location_html = (
-            '<div class="big">LOCATION WAITING</div>'
-            '<div class="small">Allow browser location permission to display current '
-            'coordinates and geo-fence status.</div>'
-        )
-
-    health_abnormal = health_status in ("HEALTH ALERT", "CRITICAL")
-    if unauthorized:
-        ai_prediction, risk = "INVALID", "INVALID"
-        mission = "ACCESS DENIED"
-    elif not authorized:
-        ai_prediction, risk = "WAITING", "WAITING"
-        mission = "WAITING FOR SCAN"
-    if unauthorized or not authorized:
-        pass
-    elif health_status == "CRITICAL":
-        ai_prediction, risk = "CRITICAL CONDITION", "CRITICAL RISK"
-    elif health_status == "HEALTH ALERT":
-        ai_prediction, risk = "ABNORMAL PATTERN", "ELEVATED RISK"
-    elif health_status == "NORMAL":
-        ai_prediction, risk = "NORMAL PATTERN", "LOW RISK"
-    else:
-        ai_prediction, risk = "WAITING FOR DATA", "UNKNOWN"
-
-    if unauthorized or not authorized:
-        pass
-    elif health_status == "NO DATA":
-        mission = "AWAITING SENSOR DATA"
-    elif health_abnormal and geofence == "OUTSIDE ZONE":
-        mission = "CRITICAL ALERT"
-    elif health_abnormal:
-        mission = "HEALTH ALERT"
-    elif geofence == "OUTSIDE ZONE":
-        mission = "GEO-FENCE ALERT"
-    else:
-        mission = "SYSTEM OPERATIONAL"
-
-    now = datetime.now().strftime("%d %b %Y  |  %H:%M:%S")
-    firebase_label = "CONNECTED" if firebase_connected else "OFFLINE"
-    firebase_class = "good" if firebase_connected else "danger"
-
-    st.markdown(
-        f'<div class="head"><div><div class="brand">🪖 SMART SOLDIER HELMET</div>'
-        f'<div class="sub">AI-ENABLED FIELD SAFETY  /  TACTICAL COMMAND CENTER</div></div>'
-        f'<div class="headright">● LIVE MONITORING<br>{now}<br>FIREBASE: '
-        f'<span class="{firebase_class}">{firebase_label}</span><br>AUTO-REFRESH: 2 SEC</div></div>',
-        unsafe_allow_html=True,
-    )
-
-
-    metrics = [
-        ("SOLDIER IDENTIFICATION", identification, "RFID AUTHENTICATION"),
-        ("HEART RATE", f"{heart_rate} BPM", "LIVE FIREBASE SENSOR VALUE" if authorized else "NO AUTHORIZED SENSOR DATA"),
-        ("TEMPERATURE", f"{temperature} °C", "FIREBASE SENSOR VALUE" if authorized else "NO AUTHORIZED SENSOR DATA"),
-        ("MISSION STATUS", mission, "CURRENT SYSTEM CONDITION"),
-    ]
-    cols = st.columns(4, gap="medium")
-    for col, (label, value, sub) in zip(cols, metrics):
-        with col:
             st.markdown(
-                f'<div class="metric"><div class="label">{label}</div>'
-                f'<div class="value">{value}</div><div class="msub">{sub}</div></div>',
+                f"""
+                <div class="command-header">
+                  <div>
+                    <div class="command-title">🪖 SMART SOLDIER HELMET</div>
+                    <div class="command-subtitle">AI-ENABLED FIELD SAFETY / TACTICAL COMMAND CENTER</div>
+                  </div>
+                  <div class="header-right">● RESETTING HELMET<br>{now}<br>WAITING FOR ESP32 ACK</div>
+                </div>
+                """,
                 unsafe_allow_html=True,
             )
+            cols = st.columns(4, gap="small")
+            labels = [
+                ("SOLDIER IDENTIFICATION", "WAITING FOR SCAN", "RFID AUTHENTICATION"),
+                ("HEART RATE", "-- BPM", "LOCKED UNTIL AUTHORIZED"),
+                ("TEMPERATURE", "-- °C", "LOCKED UNTIL AUTHORIZED"),
+                ("MISSION STATUS", "STANDBY", "RESET IN PROGRESS"),
+            ]
+            for col, (label, value, note) in zip(cols, labels):
+                with col:
+                    top_card(label, value, note)
 
-    left, middle, right = st.columns([1, 1, 1], gap="medium")
+            left, middle, right = st.columns(3, gap="small")
+            with left:
+                st.markdown('<div class="panel"><div class="panel-title">📍 GPS / GEO-FENCE LOCATION</div>', unsafe_allow_html=True)
+                show_waiting("Location is hidden until the ESP32 confirms reset and a valid card is scanned.")
+                st.markdown("</div>", unsafe_allow_html=True)
+            with middle:
+                st.markdown('<div class="panel"><div class="panel-title">❤️ HEALTH MONITORING / AI ANALYSIS</div>', unsafe_allow_html=True)
+                show_waiting("Old Firebase sensor values are being ignored.")
+                st.markdown("</div>", unsafe_allow_html=True)
+            with right:
+                st.markdown('<div class="panel"><div class="panel-title">🔐 RFID AUTHENTICATION / SECURITY</div>', unsafe_allow_html=True)
+                show_waiting("RFID reader should remain active and scan for a valid card.")
+                st.markdown("</div>", unsafe_allow_html=True)
+
+            if ack_error:
+                st.warning(f"Waiting for ESP32 reset acknowledgement. Firebase read: {ack_error}")
+            else:
+                st.info("The dashboard will unlock after the ESP32 acknowledges this reset request.")
+            st.markdown('<div class="footer">AI-ENABLED SMART SOLDIER HELMET • RESET HANDSHAKE</div>', unsafe_allow_html=True)
+            return
+
+    # Read current authentication state before reading any soldier telemetry.
+    auth, auth_error = firebase_get("/RFID_Status/current")
+    if auth_error:
+        st.error(f"Firebase authentication read error: {auth_error}")
+        return
+
+    auth = auth if isinstance(auth, dict) else {}
+    rfid_status = str(auth.get("status", "WAITING_FOR_SCAN")).strip().upper()
+    soldier_id = str(auth.get("soldier_id", "")).strip()
+
+    authorized = (
+        rfid_status in {"AUTHORIZED", "ACCESS GRANTED"}
+        and soldier_id in SOLDIER_NAMES
+    )
+    denied = rfid_status in {"ACCESS DENIED", "DENIED", "UNAUTHORIZED"}
+
+    soldier_data = {}
+    soldier_error = None
+
+    # Crucial: old soldier data is never read unless current RFID state is authorized.
+    if authorized:
+        soldier_data, soldier_error = firebase_get(f"/{soldier_id}")
+        if not isinstance(soldier_data, dict):
+            soldier_data = {}
+
+    if authorized:
+        heart_rate = safe_float(soldier_data.get("heart_rate"))
+        temperature = safe_float(soldier_data.get("temperature"))
+        humidity = safe_float(soldier_data.get("humidity"))
+        health_status = str(soldier_data.get("status", "UNKNOWN")).upper()
+        soldier_label = SOLDIER_NAMES[soldier_id]
+        mission = health_status.replace("_", " ")
+        header_status = f"LIVE MONITORING | {soldier_label}"
+    elif denied:
+        heart_rate = temperature = humidity = None
+        health_status = "LOCKED"
+        soldier_label = "ACCESS DENIED"
+        mission = "ACCESS DENIED"
+        header_status = "SECURITY ALERT | ACCESS DENIED"
+    else:
+        heart_rate = temperature = humidity = None
+        health_status = "LOCKED"
+        soldier_label = "WAITING FOR SCAN"
+        mission = "AWAITING AUTHENTICATION"
+        header_status = "WAITING FOR RFID AUTHENTICATION"
+
+    st.markdown(
+        f"""
+        <div class="command-header">
+          <div>
+            <div class="command-title">🪖 SMART SOLDIER HELMET</div>
+            <div class="command-subtitle">AI-ENABLED FIELD SAFETY / TACTICAL COMMAND CENTER</div>
+          </div>
+          <div class="header-right">● {header_status}<br>{now}<br>FIREBASE: CONNECTED<br>AUTO-REFRESH: {REFRESH_SECONDS} SEC</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    c1, c2, c3, c4 = st.columns(4, gap="small")
+    with c1:
+        top_card("SOLDIER IDENTIFICATION", soldier_label, "RFID AUTHENTICATION")
+    with c2:
+        top_card("HEART RATE", f"{heart_rate:.0f} BPM" if heart_rate is not None else "-- BPM", "LIVE FIREBASE SENSOR VALUE")
+    with c3:
+        top_card("TEMPERATURE", f"{temperature:.1f} °C" if temperature is not None else "-- °C", "DHT11 AIR TEMPERATURE")
+    with c4:
+        top_card("MISSION STATUS", mission, "CURRENT SYSTEM CONDITION")
+
+    left, middle, right = st.columns([1.02, 1.02, 1.0], gap="small")
+
+    # GPS / Google Maps panel
     with left:
-        st.markdown(
-            f'<div class="panel"><div class="ptitle">📍 GPS / GEO-FENCE LOCATION</div>'
-            f'<div class="pill {geo_class}">{geofence}</div>{location_html}'
-            f'<div class="small muted" style="margin-top:15px">SAFE ZONE RADIUS: {ZONE_RADIUS} m'
-            f'<br>REFERENCE: {ZONE_LATITUDE:.6f}, {ZONE_LONGITUDE:.6f}</div></div>',
-            unsafe_allow_html=True,
-        )
+        st.markdown('<div class="panel"><div class="panel-title">📍 GPS / GEO-FENCE LOCATION</div>', unsafe_allow_html=True)
+        if authorized:
+            lat = safe_float(soldier_data.get("latitude"))
+            lon = safe_float(soldier_data.get("longitude"))
+            gps_flag = soldier_data.get("gps_available", False)
+            gps_ok = (
+                gps_flag is True or str(gps_flag).lower() == "true"
+            ) and lat is not None and lon is not None and -90 <= lat <= 90 and -180 <= lon <= 180
 
-    with middle:
-        health_class = "danger" if health_abnormal else "good" if health_status == "NORMAL" else "warn"
-        st.markdown(
-            f'<div class="panel"><div class="ptitle">❤️ HEALTH MONITORING / AI ANALYSIS</div>'
-            f'<div class="pill {health_class}">HEALTH: {health_status}</div>'
-            f'<div class="data"><span>HEART RATE</span><b>{heart_rate} BPM</b></div>'
-            f'<div class="data"><span>TEMPERATURE</span><b>{temperature} °C</b></div>'
-            f'<div class="data"><span>AI HEALTH PREDICTION</span><b>{ai_prediction}</b></div>'
-            f'<div class="data"><span>RISK LEVEL</span><b class="{health_class}">{risk}</b></div>'
-            f'<div class="small muted" style="margin-top:15px">AI indication uses the latest health status received from Firebase.</div></div>',
-            unsafe_allow_html=True,
-        )
-
-    with right:
-        if unauthorized:
-            rfid_message = (
-                '<div class="alert">🚨 UNAUTHORIZED CARD DETECTED<br>'
-                'ACCESS DENIED — CHECK CARD AUTHORIZATION</div>'
-            )
-        elif rfid_status == "AUTHORIZED":
-            rfid_message = (
-                '<div class="small good" style="margin-top:18px">✓ REGISTERED SOLDIER VERIFIED</div>'
+            if gps_ok:
+                dist = distance_m(ZONE_LATITUDE, ZONE_LONGITUDE, lat, lon)
+                fence = "INSIDE SAFE ZONE" if dist <= ZONE_RADIUS_METERS else "GEO-FENCE ALERT"
+                map_url = f"https://maps.google.com/maps?q={lat:.6f},{lon:.6f}&z=16&output=embed"
+                st.markdown(
+                    f'<div class="status-pill">GPS FIX: ACTIVE</div>'
+                    f'<div class="small-mono">{lat:.6f}, {lon:.6f} | {fence} | {dist:.0f} m from zone</div>',
+                    unsafe_allow_html=True,
+                )
+                components.iframe(map_url, height=205, scrolling=False)
+                st.markdown(
+                    f'<div class="small-mono">SAFE ZONE RADIUS: {ZONE_RADIUS_METERS} m<br>MAP POSITION: HELMET GPS</div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    '<div class="status-pill status-wait">LOCATION WAITING</div>'
+                    '<div class="big-status">GPS FIX NOT AVAILABLE</div>'
+                    '<div class="small-mono">Waiting for NEO-6M GPS coordinates from the helmet.</div>',
+                    unsafe_allow_html=True,
+                )
+        elif denied:
+            st.markdown(
+                '<div class="status-pill status-denied">ACCESS DENIED</div>'
+                '<div class="big-status">LOCATION LOCKED</div>'
+                '<div class="small-mono">Unknown RFID card detected. Soldier location is hidden.</div>',
+                unsafe_allow_html=True,
             )
         else:
-            rfid_message = (
-                '<div class="small muted" style="margin-top:18px">PRESENT AN RFID CARD TO THE READER.<br>'
-                'DASHBOARD IS WAITING FOR THE NEXT SCAN.</div>'
+            show_waiting("Scan an authorized card to enable helmet GPS.")
+        st.markdown("</div>", unsafe_allow_html=True)
+
+    # Health panel
+    with middle:
+        st.markdown('<div class="panel"><div class="panel-title">❤️ HEALTH MONITORING / AI ANALYSIS</div>', unsafe_allow_html=True)
+        if authorized:
+            st.markdown(f'<div class="status-pill">HEALTH: {health_status}</div>', unsafe_allow_html=True)
+            st.markdown(
+                f'<div class="data-row"><span>HEART RATE</span><b>{heart_rate:.0f} BPM</b></div>'
+                if heart_rate is not None else
+                '<div class="data-row"><span>HEART RATE</span><b>NO DATA</b></div>',
+                unsafe_allow_html=True,
             )
+            st.markdown(
+                f'<div class="data-row"><span>AIR TEMPERATURE</span><b>{temperature:.1f} °C</b></div>'
+                if temperature is not None else
+                '<div class="data-row"><span>AIR TEMPERATURE</span><b>NO DATA</b></div>',
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                f'<div class="data-row"><span>HUMIDITY</span><b>{humidity:.1f} %</b></div>'
+                if humidity is not None else
+                '<div class="data-row"><span>HUMIDITY</span><b>NO DATA</b></div>',
+                unsafe_allow_html=True,
+            )
+            st.markdown(
+                '<div class="data-row"><span>AI HEALTH PREDICTION</span><b>NOT CONNECTED</b></div>'
+                '<div class="data-row"><span>RISK LEVEL</span><b>NOT CALCULATED</b></div>'
+                '<div class="small-mono" style="margin-top:9px">Sensor values refresh every 5 seconds. AI prediction is not enabled yet.</div>',
+                unsafe_allow_html=True,
+            )
+        elif denied:
+            st.markdown(
+                '<div class="status-pill status-denied">ACCESS DENIED</div>'
+                '<div class="big-status">MONITORING STOPPED</div>'
+                '<div class="small-mono">Health readings are hidden. ESP32 must stop sensor uploads until a valid card is scanned.</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            show_waiting("Health values remain locked until RFID authentication succeeds.")
+        st.markdown("</div>", unsafe_allow_html=True)
 
-        st.markdown(
-            f'<div class="panel"><div class="ptitle">🔐 RFID AUTHENTICATION / SECURITY</div>'
-            f'<div class="pill {rfid_class}">{rfid_status}</div>'
-            f'<div class="data"><span>CARD HOLDER</span><b>{holder}</b></div>'
-            f'<div class="data"><span>CARD UID</span><b>{uid}</b></div>'
-            f'<div class="data"><span>FIREBASE LINK</span><b class="{firebase_class}">{firebase_label}</b></div>'
-            f'{rfid_message}</div>',
-            unsafe_allow_html=True,
-        )
+    # RFID / security panel
+    with right:
+        st.markdown('<div class="panel"><div class="panel-title">🔐 RFID AUTHENTICATION / SECURITY</div>', unsafe_allow_html=True)
+        if authorized:
+            st.markdown(
+                f'<div class="status-pill">AUTHORIZED</div>'
+                f'<div class="data-row"><span>CARD HOLDER</span><b>{SOLDIER_NAMES[soldier_id]}</b></div>'
+                '<div class="data-row"><span>RFID STATUS</span><b>AUTHORIZED</b></div>'
+                '<div class="data-row"><span>FIREBASE LINK</span><b>CONNECTED</b></div>'
+                '<div class="data-row"><span>HELMET STATUS</span><b>ACTIVE</b></div>'
+                '<div class="small-mono" style="margin-top:18px;color:#9fd28c">✓ REGISTERED SOLDIER VERIFIED</div>',
+                unsafe_allow_html=True,
+            )
+        elif denied:
+            st.markdown(
+                '<div class="status-pill status-denied">ACCESS DENIED</div>'
+                '<div class="big-status">UNKNOWN CARD</div>'
+                '<div class="data-row"><span>AUTHENTICATION</span><b>REJECTED</b></div>'
+                '<div class="data-row"><span>SENSOR MONITORING</span><b>STOPPED</b></div>'
+                '<div class="data-row"><span>RFID READER</span><b>ACTIVE / SCANNING</b></div>'
+                '<div class="small-mono" style="margin-top:18px;color:#ffaaa0">ACCESS DENIED remains until a valid card is scanned.</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                '<div class="status-pill status-wait">WAITING FOR SCAN</div>'
+                '<div class="big-status">RFID SCANNER READY</div>'
+                '<div class="data-row"><span>AUTHENTICATION</span><b>PENDING</b></div>'
+                '<div class="data-row"><span>SENSOR MONITORING</span><b>LOCKED</b></div>'
+                '<div class="data-row"><span>RFID READER</span><b>ACTIVE / SCANNING</b></div>',
+                unsafe_allow_html=True,
+            )
+        st.markdown("</div>", unsafe_allow_html=True)
 
-    if unauthorized:
-        banner = '<div class="event danger">🚨 ACCESS DENIED — UNAUTHORIZED RFID CARD DETECTED</div>'
-    elif mission in ("CRITICAL ALERT", "HEALTH ALERT", "GEO-FENCE ALERT"):
-        banner = f'<div class="event danger">⚠ {mission} — COMMAND CENTER ATTENTION REQUIRED</div>'
-    elif mission == "SYSTEM OPERATIONAL":
-        banner = '<div class="event">● SYSTEM OPERATIONAL — RECEIVED PARAMETERS NORMAL</div>'
-    else:
-        banner = '<div class="event">● SYSTEM STANDBY — WAITING FOR SENSOR / LOCATION DATA</div>'
-    st.markdown(banner, unsafe_allow_html=True)
-
-    event_text = (
-        f"UNAUTHORIZED RFID SCAN • UID {uid}" if unauthorized
-        else f"Latest RFID status: {rfid_status}" if rfid_status == "AUTHORIZED"
-        else "Monitoring active • waiting for the next RFID scan"
+    event = (
+        "SYSTEM OPERATIONAL — RECEIVING LIVE PARAMETERS"
+        if authorized else
+        "SECURITY LOCK ACTIVE — UNKNOWN RFID CARD REJECTED"
+        if denied else
+        "WAITING FOR AUTHORIZED RFID SCAN"
     )
+    st.markdown(f'<div class="bottom-strip">● {event}</div>', unsafe_allow_html=True)
     st.markdown(
-        f'<div class="event {"danger" if unauthorized else ""}">LATEST EVENT  |  {now}  |  {event_text}</div>',
+        f'<div class="bottom-strip">LATEST EVENT | {now} | RFID STATUS: {rfid_status} | AUTO UPDATE: EVERY {REFRESH_SECONDS} SECONDS</div>',
         unsafe_allow_html=True,
     )
+    if soldier_error:
+        st.warning(f"Soldier data read issue: {soldier_error}")
     st.markdown(
-        '<div class="foot">AI-ENABLED SMART SOLDIER HELMET • LIVE FIREBASE MONITORING • TACTICAL COMMAND VIEW</div>',
+        '<div class="footer">AI-ENABLED SMART SOLDIER HELMET • LIVE FIREBASE MONITORING • TACTICAL COMMAND VIEW</div>',
         unsafe_allow_html=True,
     )
 
-    with st.expander("Firebase connection diagnostics"):
-        st.write("Soldier_001 path:", "OK" if soldier_ok else "FAILED")
-        st.write("Unknown_Cards path:", "OK" if unknown_ok else "FAILED")
-        st.write("RFID_Status/current path:", "OK" if live_ok else "FAILED")
-        st.write("Latest selected RFID record:", current_scan or "No scan record found")
-        st.caption(
-            "This dashboard checks all three paths every 2 seconds. Existing records at page load are treated as old baseline data; only later changes are displayed. "
-            "If a card scan is written to a different Firebase path, tell me the exact path."
-        )
 
-
-# Streamlit fragments rerun this dashboard automatically without requiring a browser refresh.
-if hasattr(st, "fragment"):
-    @st.fragment(run_every="2s")
-    def live_dashboard():
-        render_dashboard()
-
-    live_dashboard()
-else:
-    st.warning(
-        "Your Streamlit version does not support automatic fragment refresh. "
-        "Update Streamlit with: py -m pip install --upgrade streamlit"
-    )
-    if st.button("Refresh dashboard now"):
-        st.rerun()
-    render_dashboard()
+live_dashboard()
