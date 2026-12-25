@@ -559,28 +559,41 @@ def fresh_scan_gate(memory, auth, auth_error):
     return waiting, True
 
 
-def sync_denied_overlay(v, memory, slot):
-    """Play one uninterrupted overlay per real denied RFID session.
+def sync_denied_overlay(v, memory, now):
+    """Stage a one-shot visual notification using session state only.
 
-    The slot is created outside the polling fragment so Streamlit does not
-    clear/recreate its contents every two seconds. A fixed 3-second CSS
-    animation fades it out on its own. The persistent denial banner remains
-    inside the live dashboard, and no pointer events are intercepted.
+    A fragment must not write into a placeholder owned by the full app
+    on Streamlit versions that enforce layout-context ownership. Return
+    True only on an animation transition; the caller requests a supported
+    full-app rerun to render or dismiss the overlay at the root level.
     """
     if v["state"] == "denied":
         key = v["session"] or "denied"
         if memory.get("denied_key") != key:
-            slot.markdown(
-                '<div class="denied-overlay" aria-hidden="true">'
-                '<div class="denied-overlay-inner"><strong>ACCESS DENIED</strong>'
-                '<span>UNAUTHORIZED RFID CARD</span></div></div>',
-                unsafe_allow_html=True,
-            )
             memory["denied_key"] = key
+            memory["denied_overlay_pending"] = True
+            memory["denied_until"] = 0.0
+            return True
     elif not v["auth_error"] and memory.get("denied_key") is not None:
-        # Actual auth/session change: remove the overlay immediately.
-        slot.empty()
+        visible = bool(memory.get("denied_overlay_pending")) or now < memory.get("denied_until", 0)
         memory["denied_key"] = None
+        memory["denied_overlay_pending"] = False
+        memory["denied_until"] = 0.0
+        # If the animation has faded already, no full-app redraw is needed.
+        return visible
+    return False
+
+
+def take_denied_overlay(memory, now):
+    """Called only at the root of the full app, never inside its fragment."""
+    if not memory.pop("denied_overlay_pending", False):
+        return ""
+    memory["denied_until"] = now + 3.0
+    return (
+        '<div class="denied-overlay" aria-hidden="true">'
+        '<div class="denied-overlay-inner"><strong>ACCESS DENIED</strong>'
+        '<span>UNAUTHORIZED RFID CARD</span></div></div>'
+    )
 
 
 def run_dashboard():
@@ -589,8 +602,11 @@ def run_dashboard():
     if "helmet_memory" not in st.session_state:
         st.session_state.helmet_memory = {"events": [], "pending": None, "last_sos": None, "confirm": False, "reset_error": None}
     memory = st.session_state.helmet_memory
-    # This placeholder belongs to the full app, not to the polling fragment.
-    denied_overlay_slot = st.empty()
+    # Render the one-shot overlay only during a full-app execution.
+    # The polling fragment never writes to this layout context.
+    overlay_html = take_denied_overlay(memory, time.time())
+    if overlay_html:
+        st.markdown(overlay_html, unsafe_allow_html=True)
 
     @st.fragment(run_every=REFRESH_SECONDS)
     def live_dashboard():
@@ -624,10 +640,12 @@ def run_dashboard():
         v = derive_view(view_auth,data,auth_error,data_error,pending,memory.get("last_sos"),now)
         if v["live"] and v["sos_reported"]:
             memory["last_sos"] = {"session":v["session"],"soldier":v["soldier"]} if v["sos"] else None
-        # Only the persistent banner is redrawn on live refresh. A separate
-        # full-app placeholder gives the short overlay a stable lifetime.
-        sync_denied_overlay(v, memory, denied_overlay_slot)
+        # Normal telemetry refreshes remain fragment-only. A new denial
+        # event schedules exactly one full-app rerun to render the overlay.
+        overlay_changed = sync_denied_overlay(v, memory, now)
         record_events(v,memory,now)
+        if overlay_changed:
+            st.rerun()  # Supported full-app rerun, not a cross-layout write.
 
         st.markdown(render_header(v,now),unsafe_allow_html=True)
         # Two-step reset avoids accidental acknowledgement of an SOS.
@@ -675,4 +693,3 @@ def run_dashboard():
 
 if __name__ == "__main__":
     run_dashboard()
-
