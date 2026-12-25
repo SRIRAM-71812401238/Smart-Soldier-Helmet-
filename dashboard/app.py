@@ -84,7 +84,7 @@ html,body,.stApp,[data-testid="stAppViewContainer"]{background:#0a0f0d;color:var
 .alert.sos .alert-symbol{height:62px;width:62px;font-size:23px}
 @keyframes sosPulse{0%,100%{box-shadow:0 0 0 0 #ff67553a,0 10px 28px #0005}50%{box-shadow:0 0 0 5px #ff67551c,0 10px 32px #d92b2333}}
 @media(prefers-reduced-motion:reduce){.alert.sos{animation:none}}
-.denied-overlay{position:fixed;inset:0;z-index:999999;display:grid;place-items:center;pointer-events:none;background:#420b0bcf;backdrop-filter:blur(3px);animation:deniedDismiss var(--overlay-duration,3s) linear forwards}
+.denied-overlay{position:fixed;inset:0;z-index:999999;display:grid;place-items:center;pointer-events:none;background:#420b0bcf;backdrop-filter:blur(2px);will-change:opacity;animation:deniedDismiss 3s linear forwards}
 .denied-overlay-inner{text-align:center;padding:24px;max-width:90vw;color:#fff4f3}
 .denied-overlay-inner strong{font-size:clamp(32px,7vw,76px);font-weight:900;line-height:1.1;letter-spacing:.02em;display:block}
 .denied-overlay-inner span{font-size:16px;color:#ffd6d3;display:block;margin-top:14px}
@@ -356,10 +356,7 @@ def render_header(v, now=None):
                      "A previous SOS was recorded. Live confirmation is unavailable; do not interpret the missing update as an all-clear.", "danger", "SOS")
     elif v["state"] == "denied":
         out += alert("ACCESS DENIED","Unknown or unauthorized RFID card. Soldier telemetry is locked until a registered card is scanned.", "danger", "!")
-        overlay_seconds = min(3.0, max(0.0, finite(v.get("denied_overlay_seconds")) or 0))
-        if overlay_seconds > 0:
-            out += (f'<div class="denied-overlay" style="--overlay-duration:{overlay_seconds:.3f}s" aria-hidden="true">'
-                    '<div class="denied-overlay-inner"><strong>ACCESS DENIED</strong><span>UNAUTHORIZED RFID CARD</span></div></div>')
+
     elif v["state"] == "offline":
         out += alert("CONNECTION LOST","Unable to read Firebase. Live sensor values are hidden until the connection is restored.")
     elif v["state"] == "reset":
@@ -562,12 +559,38 @@ def fresh_scan_gate(memory, auth, auth_error):
     return waiting, True
 
 
+def sync_denied_overlay(v, memory, slot):
+    """Play one uninterrupted overlay per real denied RFID session.
+
+    The slot is created outside the polling fragment so Streamlit does not
+    clear/recreate its contents every two seconds. A fixed 3-second CSS
+    animation fades it out on its own. The persistent denial banner remains
+    inside the live dashboard, and no pointer events are intercepted.
+    """
+    if v["state"] == "denied":
+        key = v["session"] or "denied"
+        if memory.get("denied_key") != key:
+            slot.markdown(
+                '<div class="denied-overlay" aria-hidden="true">'
+                '<div class="denied-overlay-inner"><strong>ACCESS DENIED</strong>'
+                '<span>UNAUTHORIZED RFID CARD</span></div></div>',
+                unsafe_allow_html=True,
+            )
+            memory["denied_key"] = key
+    elif not v["auth_error"] and memory.get("denied_key") is not None:
+        # Actual auth/session change: remove the overlay immediately.
+        slot.empty()
+        memory["denied_key"] = None
+
+
 def run_dashboard():
     st.set_page_config(page_title="Smart Soldier Helmet", page_icon="🪖", layout="wide", initial_sidebar_state="collapsed")
     st.markdown(CSS, unsafe_allow_html=True)
     if "helmet_memory" not in st.session_state:
         st.session_state.helmet_memory = {"events": [], "pending": None, "last_sos": None, "confirm": False, "reset_error": None}
     memory = st.session_state.helmet_memory
+    # This placeholder belongs to the full app, not to the polling fragment.
+    denied_overlay_slot = st.empty()
 
     @st.fragment(run_every=REFRESH_SECONDS)
     def live_dashboard():
@@ -601,17 +624,9 @@ def run_dashboard():
         v = derive_view(view_auth,data,auth_error,data_error,pending,memory.get("last_sos"),now)
         if v["live"] and v["sos_reported"]:
             memory["last_sos"] = {"session":v["session"],"soldier":v["soldier"]} if v["sos"] else None
-        # Preserve the brief full-screen unauthorized-card overlay, but
-        # do not restart it on each live refresh.
-        if v["state"] == "denied":
-            key = v["session"] or "denied"
-            if memory.get("denied_key") != key:
-                memory["denied_key"] = key
-                memory["denied_until"] = now + 3.0
-            v["denied_overlay_seconds"] = max(0.0, memory.get("denied_until", 0)-now)
-        elif not auth_error:
-            memory["denied_key"] = None
-            memory["denied_until"] = 0
+        # Only the persistent banner is redrawn on live refresh. A separate
+        # full-app placeholder gives the short overlay a stable lifetime.
+        sync_denied_overlay(v, memory, denied_overlay_slot)
         record_events(v,memory,now)
 
         st.markdown(render_header(v,now),unsafe_allow_html=True)
@@ -660,3 +675,4 @@ def run_dashboard():
 
 if __name__ == "__main__":
     run_dashboard()
+
