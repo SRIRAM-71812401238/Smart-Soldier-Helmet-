@@ -1,0 +1,1464 @@
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <SPI.h>
+#include <MFRC522.h>
+#include <TinyGPSPlus.h>
+#include <DHT.h>
+#include <ArduinoJson.h>
+
+#define USE_ARDUINO_INTERRUPTS false
+#include <PulseSensorPlayground.h>
+
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
+#include <esp_system.h>
+#include <math.h>
+
+// ==========================================
+// WIFI CONFIGURATION
+// ==========================================
+
+const char* WIFI_SSID = "Airtel_Sri";
+const char* WIFI_PASSWORD = "air28215";
+
+// ==========================================
+// FIREBASE CONFIGURATION
+// ==========================================
+
+const char* FIREBASE_URL =
+  "https://smart-soldier-helmet-default-rtdb.firebaseio.com";
+
+const char* FIREBASE_TOKEN = "";
+
+// ==========================================
+// HARDWARE PINS
+// ==========================================
+
+#define RFID_SS 5
+#define RFID_RST 27
+
+#define GPS_RX 16
+#define GPS_TX 17
+
+#define DHT_PIN 4
+#define PULSE_PIN 34
+#define BUZZER_PIN 25
+
+#define PULSE_THRESHOLD 520
+
+// ==========================================
+// SAFE ZONE - SAME AS DASHBOARD
+// Provisional demo coordinates
+// ==========================================
+
+const double ZONE_LATITUDE = 11.289656;
+const double ZONE_LONGITUDE = 78.235959;
+const double ZONE_RADIUS = 300.0;
+
+// ==========================================
+// TIMING AND HEALTH THRESHOLDS
+// ==========================================
+
+const unsigned long UPLOAD_INTERVAL = 2000;
+const unsigned long RESET_INTERVAL = 1200;
+const unsigned long DHT_INTERVAL = 2000;
+
+const int HR_WARNING = 100;
+const int HR_CRITICAL = 120;
+
+const float TEMP_WARNING = 35.0;
+const float TEMP_CRITICAL = 40.0;
+
+// ==========================================
+// SENSOR OBJECTS
+// ==========================================
+
+MFRC522 rfid(RFID_SS, RFID_RST);
+
+TinyGPSPlus gps;
+
+DHT dht(DHT_PIN, DHT11);
+
+PulseSensorPlayground pulse;
+
+// ==========================================
+// SYSTEM STATES
+// ==========================================
+
+enum Auth {
+  WAITING,
+  AUTHORIZED,
+  DENIED
+};
+
+struct Snapshot {
+
+  Auth auth;
+
+  uint32_t revision;
+
+  char soldier[16];
+  char session[48];
+  char resetId[80];
+
+  float bpm;
+  float temperature;
+  float humidity;
+
+  double latitude;
+  double longitude;
+
+  bool gpsAvailable;
+  bool outsideZone;
+  bool buzzerActive;
+
+  uint8_t health;
+};
+
+struct ResetCommand {
+  char id[80];
+};
+
+struct PulseReading {
+  int bpm;
+  unsigned long time;
+};
+
+Snapshot currentState{};
+Snapshot sharedState{};
+
+SemaphoreHandle_t stateMutex;
+
+QueueHandle_t resetQueue;
+QueueHandle_t pulseQueue;
+
+bool pulseReady = false;
+bool gpsAfterScan = false;
+bool buzzerOn = false;
+
+unsigned long lastDHT = 0;
+unsigned long lastBeat = 0;
+unsigned long deniedAt = 0;
+unsigned long authStarted = 0;
+unsigned long lastPublish = 0;
+unsigned long lastGPSPrint = 0;
+
+uint8_t beatCount = 0;
+
+uint8_t hrWarningCount = 0;
+uint8_t hrCriticalCount = 0;
+uint8_t tempWarningCount = 0;
+uint8_t tempCriticalCount = 0;
+
+// ==========================================
+// SHARE SYSTEM STATE SAFELY
+// ==========================================
+
+void publishState() {
+
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+
+  sharedState = currentState;
+
+  xSemaphoreGive(stateMutex);
+}
+
+Snapshot getState() {
+
+  Snapshot result;
+
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+
+  result = sharedState;
+
+  xSemaphoreGive(stateMutex);
+
+  return result;
+}
+
+// ==========================================
+// AUTHENTICATION STATUS
+// ==========================================
+
+const char* authLabel(Auth state) {
+
+  if (state == AUTHORIZED)
+    return "AUTHORIZED";
+
+  if (state == DENIED)
+    return "DENIED";
+
+  return "WAITING_FOR_SCAN";
+}
+
+// ==========================================
+// BUZZER CONTROL
+// ==========================================
+
+void setBuzzer(bool enabled) {
+
+  if (buzzerOn == enabled)
+    return;
+
+  buzzerOn = enabled;
+
+  if (enabled) {
+
+    tone(BUZZER_PIN, 2000);
+
+  } else {
+
+    noTone(BUZZER_PIN);
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+}
+
+// ==========================================
+// CLEAR PREVIOUS SENSOR DATA
+// ==========================================
+
+void clearSensors() {
+
+  currentState.bpm = NAN;
+  currentState.temperature = NAN;
+  currentState.humidity = NAN;
+
+  currentState.latitude = NAN;
+  currentState.longitude = NAN;
+
+  currentState.gpsAvailable = false;
+  currentState.outsideZone = false;
+  currentState.buzzerActive = false;
+
+  currentState.health = 0;
+
+  gpsAfterScan = false;
+
+  beatCount = 0;
+  lastBeat = 0;
+
+  hrWarningCount = 0;
+  hrCriticalCount = 0;
+
+  tempWarningCount = 0;
+  tempCriticalCount = 0;
+
+  lastDHT = millis();
+
+  xQueueReset(pulseQueue);
+
+  setBuzzer(false);
+}
+
+// ==========================================
+// CHANGE RFID SESSION
+// ==========================================
+
+void changeAuth(
+  Auth status,
+  const char* soldier
+) {
+
+  clearSensors();
+
+  currentState.auth = status;
+
+  authStarted = millis();
+
+  currentState.revision++;
+
+  snprintf(
+    currentState.soldier,
+    sizeof(currentState.soldier),
+    "%s",
+    soldier
+  );
+
+  snprintf(
+    currentState.session,
+    sizeof(currentState.session),
+    "%08lx-%08lx-%08lx",
+    (unsigned long)esp_random(),
+    (unsigned long)millis(),
+    (unsigned long)currentState.revision
+  );
+
+  if (status == DENIED) {
+
+    deniedAt = millis();
+
+    Serial.println("ACCESS DENIED");
+    Serial.println("SENSOR MONITORING STOPPED");
+
+  } else if (status == AUTHORIZED) {
+
+    Serial.println("ACCESS GRANTED");
+    Serial.println("SOLDIER 1 AUTHORIZED");
+    Serial.println("SENSOR MONITORING ACTIVE");
+
+  } else {
+
+    Serial.println("WAITING FOR RFID SCAN");
+  }
+
+  publishState();
+}
+
+// ==========================================
+// RFID SCANNING
+// ==========================================
+
+void scanRFID() {
+
+  if (!rfid.PICC_IsNewCardPresent())
+    return;
+
+  if (!rfid.PICC_ReadCardSerial()) {
+
+    Serial.println("RFID CARD READ FAILED");
+    return;
+  }
+
+  Serial.println();
+  Serial.println("RFID CARD DETECTED");
+
+  // Soldier 1 registered UID
+  const byte allowedUID[] = {
+    0xB6, 0x66, 0x13, 0x06
+  };
+
+  bool allowed =
+    rfid.uid.size == sizeof(allowedUID);
+
+  if (allowed) {
+
+    for (byte i = 0; i < sizeof(allowedUID); i++) {
+
+      if (rfid.uid.uidByte[i] != allowedUID[i]) {
+
+        allowed = false;
+        break;
+      }
+    }
+  }
+
+  rfid.PICC_HaltA();
+  rfid.PCD_StopCrypto1();
+
+  if (allowed) {
+
+    changeAuth(
+      AUTHORIZED,
+      "Soldier_001"
+    );
+
+  } else {
+
+    changeAuth(
+      DENIED,
+      ""
+    );
+  }
+
+  Serial.println("READY FOR NEXT SCAN");
+}
+
+// ==========================================
+// GEO-FENCE DISTANCE CALCULATION
+// ==========================================
+
+double distanceMeters(
+  double latitude,
+  double longitude
+) {
+
+  const double rad = PI / 180.0;
+
+  double lat1 = ZONE_LATITUDE * rad;
+  double lat2 = latitude * rad;
+
+  double dLat =
+    (latitude - ZONE_LATITUDE) * rad;
+
+  double dLon =
+    (longitude - ZONE_LONGITUDE) * rad;
+
+  double a =
+
+    pow(sin(dLat / 2), 2)
+
+    + cos(lat1) * cos(lat2)
+
+    * pow(sin(dLon / 2), 2);
+
+  if (a < 0) a = 0;
+  if (a > 1) a = 1;
+
+  return 6371000.0 *
+         2.0 * asin(sqrt(a));
+}
+
+// ==========================================
+// GPS MONITORING
+// ==========================================
+
+void readGPS() {
+
+  while (Serial2.available()) {
+
+    char c = Serial2.read();
+
+    if (gps.encode(c) &&
+        gps.location.isUpdated()) {
+
+      double lat = gps.location.lat();
+      double lon = gps.location.lng();
+
+      if (currentState.auth == AUTHORIZED &&
+          gps.location.isValid() &&
+          gps.location.age() <= 5000 &&
+          !(lat == 0 && lon == 0) &&
+          lat >= -90 && lat <= 90 &&
+          lon >= -180 && lon <= 180) {
+
+        currentState.latitude = lat;
+        currentState.longitude = lon;
+
+        gpsAfterScan = true;
+      }
+    }
+  }
+
+  if (currentState.auth != AUTHORIZED)
+    return;
+
+  currentState.gpsAvailable =
+
+    gpsAfterScan &&
+    gps.location.isValid() &&
+    gps.location.age() <= 5000;
+
+  currentState.outsideZone =
+
+    currentState.gpsAvailable &&
+
+    distanceMeters(
+      currentState.latitude,
+      currentState.longitude
+    ) > ZONE_RADIUS;
+
+  if (millis() - lastGPSPrint >= 5000) {
+
+    lastGPSPrint = millis();
+
+    Serial.print("GPS CHARACTERS: ");
+    Serial.println(gps.charsProcessed());
+
+    Serial.print("GPS SATELLITES: ");
+    Serial.println(gps.satellites.value());
+
+    if (currentState.gpsAvailable) {
+
+      Serial.println("GPS FIX AVAILABLE");
+
+      Serial.print("DISTANCE FROM SAFE ZONE CENTRE: ");
+
+      Serial.println(
+        distanceMeters(
+          currentState.latitude,
+          currentState.longitude
+        )
+      );
+
+    } else {
+
+      Serial.println("WAITING FOR GPS FIX");
+    }
+  }
+}
+
+// ==========================================
+// PULSE SENSOR SAMPLING TASK
+// Separate from RFID and Firebase
+// ==========================================
+
+void pulseTask(void* parameter) {
+
+  for (;;) {
+
+    if (pulseReady) {
+
+      pulse.sawNewSample();
+
+      if (pulse.sawStartOfBeat()) {
+
+        PulseReading reading;
+
+        reading.bpm =
+          pulse.getBeatsPerMinute();
+
+        reading.time = millis();
+
+        xQueueOverwrite(
+          pulseQueue,
+          &reading
+        );
+      }
+    }
+
+    vTaskDelay(1);
+  }
+}
+
+// ==========================================
+// CONFIRM ABNORMAL READINGS
+// ==========================================
+
+uint8_t countReading(
+  uint8_t count,
+  bool condition
+) {
+
+  if (!condition)
+    return 0;
+
+  return count < 2 ? count + 1 : 2;
+}
+
+// ==========================================
+// HEART RATE MONITORING
+// ==========================================
+
+void readHeartRate() {
+
+  PulseReading reading{};
+
+  if (xQueueReceive(
+        pulseQueue,
+        &reading,
+        0
+      ) == pdTRUE) {
+
+    if (currentState.auth == AUTHORIZED &&
+        (int32_t)(reading.time - authStarted) >= 0) {
+
+      if (reading.bpm >= 30 &&
+          reading.bpm <= 220) {
+
+        lastBeat = reading.time;
+
+        if (beatCount < 3)
+          beatCount++;
+
+        if (beatCount >= 3) {
+
+          currentState.bpm = reading.bpm;
+
+          hrWarningCount = countReading(
+            hrWarningCount,
+            reading.bpm >= HR_WARNING
+          );
+
+          hrCriticalCount = countReading(
+            hrCriticalCount,
+            reading.bpm > HR_CRITICAL
+          );
+
+          Serial.print("HEART RATE: ");
+          Serial.print(reading.bpm);
+          Serial.println(" BPM");
+        }
+
+      } else {
+
+        currentState.bpm = NAN;
+
+        beatCount = 0;
+        hrWarningCount = 0;
+        hrCriticalCount = 0;
+      }
+    }
+  }
+
+  if (currentState.auth != AUTHORIZED)
+    return;
+
+  if (lastBeat &&
+      millis() - lastBeat > 4000) {
+
+    currentState.bpm = NAN;
+
+    beatCount = 0;
+
+    hrWarningCount = 0;
+    hrCriticalCount = 0;
+  }
+}
+
+// ==========================================
+// DHT11 TEMPERATURE AND HUMIDITY
+// ==========================================
+
+void readDHT() {
+
+  if (currentState.auth != AUTHORIZED)
+    return;
+
+  if (millis() - lastDHT < DHT_INTERVAL)
+    return;
+
+  lastDHT = millis();
+
+  float t = dht.readTemperature();
+  float h = dht.readHumidity();
+
+  currentState.temperature =
+
+    isfinite(t) && t >= -10 && t <= 60
+    ? t : NAN;
+
+  currentState.humidity =
+
+    isfinite(h) && h >= 0 && h <= 100
+    ? h : NAN;
+
+  tempWarningCount = countReading(
+
+    tempWarningCount,
+
+    isfinite(currentState.temperature) &&
+    currentState.temperature >= TEMP_WARNING
+  );
+
+  tempCriticalCount = countReading(
+
+    tempCriticalCount,
+
+    isfinite(currentState.temperature) &&
+    currentState.temperature >= TEMP_CRITICAL
+  );
+
+  if (isfinite(currentState.temperature) &&
+      isfinite(currentState.humidity)) {
+
+    Serial.print("AIR TEMPERATURE: ");
+    Serial.print(t);
+    Serial.println(" C");
+
+    Serial.print("HUMIDITY: ");
+    Serial.print(h);
+    Serial.println(" %");
+
+  } else {
+
+    Serial.println("DHT11 READING UNAVAILABLE");
+  }
+}
+
+// ==========================================
+// HEALTH CLASSIFICATION
+// ==========================================
+
+void updateHealth() {
+
+  if (currentState.auth != AUTHORIZED) {
+
+    currentState.health = 0;
+    return;
+  }
+
+  if (hrCriticalCount >= 2 ||
+      tempCriticalCount >= 2) {
+
+    currentState.health = 2;
+
+  } else if (hrWarningCount >= 2 ||
+             tempWarningCount >= 2) {
+
+    currentState.health = 1;
+
+  } else {
+
+    currentState.health = 0;
+  }
+}
+
+// ==========================================
+// AUTOMATIC BUZZER ALERT
+// ==========================================
+
+void updateBuzzer() {
+
+  unsigned long now = millis();
+
+  bool sound = false;
+  bool alert = false;
+
+  if (currentState.auth == DENIED) {
+
+    alert = now - deniedAt < 600;
+    sound = alert;
+
+  } else if (currentState.auth == AUTHORIZED) {
+
+    if (currentState.health == 2) {
+
+      alert = true;
+      sound = now % 400 < 200;
+
+    } else if (currentState.outsideZone) {
+
+      alert = true;
+      sound = now % 1000 < 300;
+
+    } else if (currentState.health == 1) {
+
+      alert = true;
+      sound = now % 2000 < 150;
+    }
+  }
+
+  currentState.buzzerActive = alert;
+
+  setBuzzer(sound);
+}
+
+// ==========================================
+// FIREBASE HTTP COMMUNICATION
+// ==========================================
+
+bool firebaseRequest(
+
+  const char* method,
+
+  const String& path,
+
+  const String& payload,
+
+  String& response
+
+) {
+
+  if (WiFi.status() != WL_CONNECTED)
+    return false;
+
+  WiFiClientSecure client;
+
+  // Prototype only:
+  // use certificate validation for deployment.
+  client.setInsecure();
+
+  HTTPClient http;
+
+  String url =
+    String(FIREBASE_URL) +
+    path +
+    ".json";
+
+  if (strlen(FIREBASE_TOKEN) > 0) {
+
+    url += "?auth=";
+    url += FIREBASE_TOKEN;
+  }
+
+  if (!http.begin(client, url))
+    return false;
+
+  http.setConnectTimeout(2000);
+  http.setTimeout(2500);
+
+  http.addHeader(
+    "Content-Type",
+    "application/json"
+  );
+
+  int code;
+
+  if (strcmp(method, "GET") == 0) {
+
+    code = http.GET();
+
+  } else if (strcmp(method, "PUT") == 0) {
+
+    code = http.PUT(payload);
+
+  } else {
+
+    code = http.PATCH(payload);
+  }
+
+  bool success =
+    code >= 200 && code < 300;
+
+  if (success) {
+
+    response = http.getString();
+
+    if (strcmp(method, "GET") != 0) {
+
+      Serial.print("FIREBASE RESPONSE: ");
+      Serial.println(code);
+    }
+
+  } else {
+
+    Serial.print("FIREBASE ERROR: ");
+    Serial.println(code);
+
+    Serial.println(path);
+  }
+
+  http.end();
+
+  return success;
+}
+
+// ==========================================
+// JSON HELPER
+// ==========================================
+
+bool sendJSON(
+  const char* method,
+  const String& path,
+  JsonDocument& doc
+) {
+
+  String payload;
+  String response;
+
+  serializeJson(doc, payload);
+
+  return firebaseRequest(
+    method,
+    path,
+    payload,
+    response
+  );
+}
+
+// ==========================================
+// UPLOAD RFID STATUS
+// ==========================================
+
+bool uploadRFID(const Snapshot& state) {
+
+  JsonDocument doc;
+
+  doc["status"] =
+    authLabel(state.auth);
+
+  doc["soldier_id"] =
+    state.soldier;
+
+  doc["session_id"] =
+    state.session;
+
+  doc["updated_at"][".sv"] =
+    "timestamp";
+
+  bool success = sendJSON(
+    "PUT",
+    "/RFID_Status/current",
+    doc
+  );
+
+  if (success) {
+
+    Serial.println(
+      "RFID STATUS UPDATED IN FIREBASE"
+    );
+  }
+
+  return success;
+}
+
+// ==========================================
+// UPLOAD SENSOR DATA
+// ==========================================
+
+bool uploadSensors(const Snapshot& state) {
+
+  JsonDocument doc;
+
+  doc["soldier_id"] = state.soldier;
+  doc["session_id"] = state.session;
+  doc["rfid_status"] = "AUTHORIZED";
+
+  if (isfinite(state.bpm))
+    doc["heart_rate"] = state.bpm;
+  else
+    doc["heart_rate"] = nullptr;
+
+  if (isfinite(state.temperature))
+    doc["temperature"] = state.temperature;
+  else
+    doc["temperature"] = nullptr;
+
+  if (isfinite(state.humidity))
+    doc["humidity"] = state.humidity;
+  else
+    doc["humidity"] = nullptr;
+
+  doc["gps_available"] =
+    state.gpsAvailable;
+
+  if (state.gpsAvailable) {
+
+    doc["latitude"] = state.latitude;
+    doc["longitude"] = state.longitude;
+
+  } else {
+
+    doc["latitude"] = nullptr;
+    doc["longitude"] = nullptr;
+  }
+
+  if (state.health == 2) {
+
+    doc["status"] = "CRITICAL";
+
+  } else if (state.outsideZone) {
+
+    doc["status"] = "GEO-FENCE ALERT";
+
+  } else if (state.health == 1) {
+
+    doc["status"] = "WARNING";
+
+  } else if (!state.gpsAvailable ||
+             !isfinite(state.bpm) ||
+             !isfinite(state.temperature) ||
+             !isfinite(state.humidity)) {
+
+    doc["status"] = "SENSOR WAITING";
+
+  } else {
+
+    doc["status"] = "NORMAL";
+  }
+
+  doc["buzzer_status"] =
+
+    state.buzzerActive
+    ? "ALERT ACTIVE"
+    : "OFF";
+
+  doc["updated_at"][".sv"] =
+    "timestamp";
+
+  bool success = sendJSON(
+
+    "PATCH",
+
+    String("/") + state.soldier,
+
+    doc
+  );
+
+  if (success) {
+
+    Serial.println(
+      "SENSOR DATA UPLOADED SUCCESSFULLY"
+    );
+  }
+
+  return success;
+}
+
+// ==========================================
+// SEPARATE FIREBASE NETWORK TASK
+// ==========================================
+
+void networkTask(void* parameter) {
+
+  bool wifiConnected = false;
+
+  uint32_t publishedRevision = 0;
+
+  unsigned long lastUpload = 0;
+  unsigned long lastPoll = 0;
+
+  bool uploadImmediately = true;
+
+  char pendingReset[80] = "";
+  char handledReset[80] = "";
+
+  for (;;) {
+
+    // Automatic reconnection handled by WiFi.
+    // Do not repeatedly call WiFi.reconnect().
+
+    if (WiFi.status() != WL_CONNECTED) {
+
+      if (wifiConnected) {
+
+        wifiConnected = false;
+        publishedRevision = 0;
+
+        Serial.println("WIFI DISCONNECTED");
+        Serial.println("RFID STILL ACTIVE");
+      }
+
+      vTaskDelay(pdMS_TO_TICKS(100));
+
+      continue;
+    }
+
+    if (!wifiConnected) {
+
+      wifiConnected = true;
+
+      Serial.println(
+        "WIFI CONNECTED SUCCESSFULLY"
+      );
+
+      Serial.print("IP ADDRESS: ");
+      Serial.println(WiFi.localIP());
+
+      Serial.print("SIGNAL STRENGTH: ");
+      Serial.println(WiFi.RSSI());
+    }
+
+    Snapshot state = getState();
+
+    // Prioritize RFID updates.
+
+    if (state.revision != publishedRevision) {
+
+      if (uploadRFID(state)) {
+
+        publishedRevision = state.revision;
+
+        uploadImmediately = true;
+
+        if (state.auth == DENIED) {
+
+          JsonDocument denied;
+
+          denied["status"] = "DENIED";
+
+          denied["updated_at"][".sv"] =
+            "timestamp";
+
+          sendJSON(
+
+            "PUT",
+
+            "/Unknown_Cards/rfid",
+
+            denied
+          );
+        }
+      }
+
+      vTaskDelay(pdMS_TO_TICKS(100));
+
+      continue;
+    }
+
+    // Acknowledge dashboard reset.
+
+    if (pendingReset[0] &&
+        strcmp(
+          state.resetId,
+          pendingReset
+        ) == 0) {
+
+      JsonDocument ack;
+
+      ack["request_id"] =
+        pendingReset;
+
+      ack["status"] =
+        "RESET_DONE";
+
+      ack["updated_at"][".sv"] =
+        "timestamp";
+
+      if (sendJSON(
+
+            "PUT",
+
+            "/System_Control/reset_ack",
+
+            ack
+
+          )) {
+
+        snprintf(
+
+          handledReset,
+
+          sizeof(handledReset),
+
+          "%s",
+
+          pendingReset
+        );
+
+        pendingReset[0] = '\0';
+
+        Serial.println(
+          "RESET ACKNOWLEDGED"
+        );
+      }
+    }
+
+    unsigned long now = millis();
+
+    // Check dashboard reset requests.
+
+    if (!pendingReset[0] &&
+        now - lastPoll >= RESET_INTERVAL) {
+
+      lastPoll = now;
+
+      String response;
+
+      if (firebaseRequest(
+
+            "GET",
+
+            "/System_Control/reset_request",
+
+            "",
+
+            response
+
+          )) {
+
+        JsonDocument request;
+
+        if (!deserializeJson(
+              request,
+              response
+            )) {
+
+          const char* command =
+            request["command"] | "";
+
+          const char* id =
+            request["request_id"] | "";
+
+          if (
+
+            strcmp(
+              command,
+              "RESET_TO_WAITING"
+            ) == 0
+
+            && strlen(id) > 0
+
+            && strlen(id) < sizeof(pendingReset)
+
+            && strcmp(id, handledReset) != 0
+
+          ) {
+
+            snprintf(
+
+              pendingReset,
+
+              sizeof(pendingReset),
+
+              "%s",
+
+              id
+            );
+
+            ResetCommand cmd{};
+
+            snprintf(
+
+              cmd.id,
+
+              sizeof(cmd.id),
+
+              "%s",
+
+              id
+            );
+
+            xQueueOverwrite(
+              resetQueue,
+              &cmd
+            );
+          }
+        }
+      }
+    }
+
+    // Upload latest authorized sensor data.
+
+    state = getState();
+
+    now = millis();
+
+    if (
+
+      !pendingReset[0]
+
+      && state.auth == AUTHORIZED
+
+      && state.revision == publishedRevision
+
+      && (
+
+        uploadImmediately ||
+
+        now - lastUpload >= UPLOAD_INTERVAL
+      )
+
+    ) {
+
+      lastUpload = now;
+
+      uploadImmediately = false;
+
+      uploadSensors(state);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(40));
+  }
+}
+
+// ==========================================
+// ESP32 SETUP
+// ==========================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  delay(100);
+
+  Serial.println("==========================");
+  Serial.println("SMART SOLDIER HELMET");
+  Serial.println("FINAL INTEGRATED SYSTEM");
+  Serial.println("==========================");
+
+  // Buzzer initialization
+
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  digitalWrite(BUZZER_PIN, LOW);
+
+  // RFID initialization
+
+  SPI.begin(18, 19, 23, RFID_SS);
+
+  rfid.PCD_Init();
+
+  delay(100);
+
+  rfid.PCD_DumpVersionToSerial();
+
+  Serial.println("RFID SCANNER READY");
+
+  // DHT11 initialization
+
+  dht.begin();
+
+  Serial.println("DHT11 INITIALIZED");
+
+  // GPS initialization
+
+  Serial2.begin(
+
+    9600,
+
+    SERIAL_8N1,
+
+    GPS_RX,
+
+    GPS_TX
+  );
+
+  Serial.println("GPS INITIALIZED");
+
+  // Pulse sensor initialization
+
+  analogReadResolution(10);
+
+  pulse.analogInput(PULSE_PIN);
+
+  pulse.setThreshold(PULSE_THRESHOLD);
+
+  pulseReady = pulse.begin();
+
+  Serial.println(
+
+    pulseReady
+
+    ? "PULSE SENSOR INITIALIZED"
+
+    : "PULSE SENSOR INITIALIZATION FAILED"
+  );
+
+  // Thread-safe communication
+
+  stateMutex =
+    xSemaphoreCreateMutex();
+
+  resetQueue =
+    xQueueCreate(
+      1,
+      sizeof(ResetCommand)
+    );
+
+  pulseQueue =
+    xQueueCreate(
+      1,
+      sizeof(PulseReading)
+    );
+
+  if (!stateMutex ||
+      !resetQueue ||
+      !pulseQueue) {
+
+    Serial.println(
+      "SYSTEM INITIALIZATION FAILED"
+    );
+
+    while (true)
+      delay(1000);
+  }
+
+  changeAuth(WAITING, "");
+
+  // Start pulse sampling task
+
+  if (pulseReady) {
+
+    if (xTaskCreate(
+
+          pulseTask,
+
+          "pulse",
+
+          4096,
+
+          nullptr,
+
+          2,
+
+          nullptr
+
+        ) != pdPASS) {
+
+      pulseReady = false;
+
+      Serial.println("PULSE TASK FAILED");
+    }
+  }
+
+  // Non-blocking Wi-Fi connection
+
+  WiFi.mode(WIFI_STA);
+
+  WiFi.setAutoReconnect(true);
+
+  WiFi.begin(
+    WIFI_SSID,
+    WIFI_PASSWORD
+  );
+
+  Serial.println("CONNECTING TO WIFI");
+
+  // Start independent Firebase task
+
+  if (xTaskCreate(
+
+        networkTask,
+
+        "firebase",
+
+        12288,
+
+        nullptr,
+
+        1,
+
+        nullptr
+
+      ) != pdPASS) {
+
+    Serial.println("FIREBASE TASK FAILED");
+
+    while (true)
+      delay(1000);
+  }
+
+  Serial.println("SYSTEM READY");
+}
+
+// ==========================================
+// MAIN LOOP
+// ==========================================
+
+void loop() {
+
+  ResetCommand cmd{};
+
+  // Dashboard reset
+
+  if (xQueueReceive(
+
+        resetQueue,
+
+        &cmd,
+
+        0
+
+      ) == pdTRUE) {
+
+    Serial.println(
+      "DASHBOARD RESET REQUEST RECEIVED"
+    );
+
+    snprintf(
+
+      currentState.resetId,
+
+      sizeof(currentState.resetId),
+
+      "%s",
+
+      cmd.id
+    );
+
+    changeAuth(WAITING, "");
+
+    Serial.println(
+      "SESSION CLEARED - SCAN RFID AGAIN"
+    );
+  }
+
+  // Continuous RFID scanning
+
+  scanRFID();
+
+  // Sensor monitoring
+
+  readGPS();
+  readHeartRate();
+  readDHT();
+
+  updateHealth();
+  updateBuzzer();
+
+  // Share latest measurements
+
+  if (millis() - lastPublish >= 50) {
+
+    lastPublish = millis();
+
+    publishState();
+  }
+
+  delay(1);
+}
